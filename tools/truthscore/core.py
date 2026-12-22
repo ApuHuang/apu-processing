@@ -76,7 +76,7 @@ class Front:
 def front(split: Split, settings: pipeline.ProcessingSettings) -> tuple[Front, dict]:
     surf = background.model(split.B, settings.background, sample_mask=split.mask).surfaces \
         if settings.background_enabled else np.zeros_like(split.B)
-    bal = color.measure_balance(split.B - surf) if settings.color_enabled else None
+    bal = color.measure_balance(split.B - surf, by_filter=True) if settings.color_enabled else None
     report = {}
     # 在 A 上自己量會差多少（σ₈ 倍數、倍率比）：去光與校色對噪聲的穩定度
     for s, a in split.subs.items():
@@ -87,7 +87,7 @@ def front(split: Split, settings: pipeline.ProcessingSettings) -> tuple[Front, d
             d = (sa - surf)[:, split.mask]
             r["background_diff"] = float(np.sqrt(np.mean((d - d.mean(axis=1, keepdims=True)) ** 2)) / sig)
         if bal is not None:
-            ba = color.measure_balance(a - surf)
+            ba = color.measure_balance(a - surf, by_filter=True)
             r["color_diff"] = float(max(abs(ga / gb - 1) for ga, gb in zip(ba.gains, bal.gains)))
         report[s] = r
     return Front(surf, bal), report

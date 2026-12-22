@@ -110,7 +110,7 @@ class Processor:
         if balance is None:
             if settings.color_enabled and x.ndim == 3:
                 progress(0.3, Msg("stage.color"))
-                balance = color.measure_balance(x)
+                balance = color.measure_balance(x, by_filter=True)
             else:
                 balance = False
             self._cache["color"] = (key, balance)

@@ -338,3 +338,20 @@ def test_star_with_halo_stays_monotonic():
     prof = [float(np.median(L[(rr >= r) & (rr < r + 1) & left])) for r in range(2, 40)]
     assert all(b <= a + 2e-5 for a, b in zip(prof, prof[1:])), np.round(np.array(prof) - base, 5)
     assert L.min() > base - 1e-4
+
+
+def _star_table(angle, scatter=0.02, n=400):
+    """星色在 (B−G, G−R) 圖上排成指定方向的一條線。"""
+    rng = np.random.default_rng(5)
+    a = math.radians(angle)
+    t, r = rng.normal(0, 0.4, n), rng.normal(0, scatter, n)
+    x, y = t * math.cos(a) - r * math.sin(a) + 0.3, t * math.sin(a) + r * math.cos(a) - 0.2
+    flux = np.column_stack([10 ** (0.4 * y), np.ones(n), 10 ** (-0.4 * x)])
+    return color.StarTable(flux, np.full(n, 100.0), n)
+
+
+def test_broadband_star_colours_get_their_own_blue_target():
+    assert color.target_bg(_star_table(50)) == color.BROADBAND_BG
+    assert color.target_bg(_star_table(88)) == color.TARGET_BG            # 雙峰窄帶：照舊
+    assert color.target_bg(_star_table(45, scatter=0.2)) == color.TARGET_BG   # 排不成一條線：照舊
+    assert color.target_bg(_star_table(50, n=60)) == color.TARGET_BG      # 星太少：照舊

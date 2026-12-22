@@ -11,7 +11,7 @@ for k in splits()["tune"] + splits()["holdout"]:
     s = Sample(k)
     raw = s.load_raw()
     ours = background.correct(raw)
-    bal = color.measure_balance(ours)
+    bal = color.measure_balance(ours, by_filter=True)
     ours = color.apply(ours, bal)
     color_path = s.stage_path("color")
     if not color_path:
