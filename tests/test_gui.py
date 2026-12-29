@@ -519,3 +519,28 @@ def test_recommended_applies_right_away(view, tk_root, tmp_path, monkeypatch):
     view.apply_recommended()
     _wait(tk_root, lambda: view.result is not first and view.job is None)
     assert view.applied == gui.pipeline.ProcessingSettings() and not view.has_changes()
+
+
+def test_panel_width_is_remembered(view, tk_root):
+    view.set_panel_width(420)
+    assert gui.load_settings()["panel_width"] == 420 and view._panel_width() == 420
+    view.set_panel_width(10)                                   # 不能比預設窄
+    assert view._panel_width() == gui.Darkroom.panel_width
+
+
+def test_stage_track_follows_the_processing_steps(view, tk_root, tmp_path):
+    seen = []
+    view.progress.set, original = (lambda stage: (seen.append(stage), original(stage))), view.progress.set
+    view.open_image(_fits(tmp_path))
+    _wait(tk_root, lambda: view.current_is_full and view.job is None)
+    assert [s for s in seen if s] == list(gui.STAGES)
+
+
+def test_slider_fills_from_zero_and_snaps(view, tk_root):
+    s = view.denoise_slider.scale
+    s.set_value(33.4)
+    assert view.v["denoise"].get() == 33
+    s._nudge(1)
+    assert view.v["denoise"].get() == 34
+    s.set_value(1000)
+    assert view.v["denoise"].get() == 100

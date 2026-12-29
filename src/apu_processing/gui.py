@@ -28,12 +28,14 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Callable
 
 import numpy as np
+from PIL import Image, ImageTk
 
 from . import __version__, compose, coverage, display, geometry, imageio, pipeline, recipe, stretch, update
 from .canvas import ImageCanvas
 from .curves import CurveEditor
-from .darkroom import (IS_MAC, Darkroom, Fonts, MetricRow, PanelGroup, ParameterSlider, ParameterToggle,
-                       Segmented, Tooltip, dark_title_bar, enable_dpi_awareness, setup_style)
+from .darkroom import (IS_MAC, Darkroom, EmptySky, Fonts, IconButton, MetricRow, PanelGroup, ParameterSlider,
+                       ParameterToggle, Segmented, StageTrack, Tooltip, dark_title_bar, enable_dpi_awareness,
+                       setup_style)
 from .detail import _block_mean
 from .i18n import APP_NAME, LANGUAGES, Msg, get_language, set_language, tr
 from .loupe import Loupe, Picture
@@ -42,6 +44,8 @@ from .settings import load_settings, save_settings
 
 ASSETS = Path(__file__).parent / "assets"
 ICON = ASSETS / "app.ico"
+LOGO = ASSETS / "icon_128.png"
+STAGES = ("background", "color", "denoise", "detail", "stretch")   # 狀態列的五格
 OPEN_SHORTCUT = "⌘O" if IS_MAC else "Ctrl+O"
 DEBOUNCE_MS = 300
 QUICK_DENOISE = 0.5          # 縮圖快速預覽的降噪強度上限
@@ -337,7 +341,7 @@ class ProcessingView(tk.Frame):
         body = tk.Frame(self, bg=Darkroom.canvas)
         body.pack(fill="both", expand=True)
         self._build_panel(body)
-        tk.Frame(body, bg=Darkroom.separator, width=1).pack(side="right", fill="y")
+        self._build_panel_handle(body)
         area = tk.Frame(body, bg=Darkroom.canvas)
         area.pack(side="left", fill="both", expand=True)
         self.canvas = ImageCanvas(area, on_zoom=lambda _z: self._refresh_summary())
@@ -345,10 +349,8 @@ class ProcessingView(tk.Frame):
         self.canvas.on_hover = self._refresh_summary
         self.canvas.on_click = lambda x, y: self.loupe.look_at(x, y)
         self.canvas.pack(fill="both", expand=True)
-        self.empty = tk.Frame(area, bg=Darkroom.canvas)
-        tk.Label(self.empty, text=APP_NAME, font=self.fonts.hero, fg=Darkroom.label, bg=Darkroom.canvas).pack()
-        tk.Label(self.empty, text=tr("gui.empty.hint", shortcut=OPEN_SHORTCUT), font=self.fonts.hero_sub,
-                 fg=Darkroom.secondary, bg=Darkroom.canvas, justify="center").pack(pady=(self.px(8), 0))
+        self.empty = EmptySky(area, self, APP_NAME, tr("gui.empty.hint"),
+                              f"{tr('gui.btn.open')}  {OPEN_SHORTCUT}", self.ask_open)
         self._tag_widgets(self)
         self._refresh_all()
 
@@ -370,11 +372,20 @@ class ProcessingView(tk.Frame):
         tk.Frame(self, bg=D.separator, height=1).pack(fill="x")
         identity = tk.Frame(bar, bg=D.chrome)
         identity.pack(side="left", padx=(self.px(14), 0))
+        if LOGO.is_file():
+            with Image.open(LOGO) as im:
+                n = self.px(26)
+                self._logo = ImageTk.PhotoImage(im.convert("RGBA").resize((n, n), Image.LANCZOS), master=self)
+            tk.Label(identity, image=self._logo, bg=D.chrome, bd=0).pack(side="left", padx=(0, self.px(9)))
         tk.Label(identity, text=APP_NAME, font=self.fonts.title, fg=D.label, bg=D.chrome).pack(side="left")
-        badge = tk.Frame(identity, bg=D.beta, padx=1, pady=1)
+        badge = tk.Frame(identity, bg=D.separator_strong, padx=1, pady=1)
         badge.pack(side="left", padx=(self.px(7), 0))
-        tk.Label(badge, text=f"v{__version__}", font=self.fonts.badge, fg=D.beta, bg=D.chrome,
-                 padx=self.px(4)).pack()
+        version = tk.Label(badge, text=f"v{__version__}", font=self.fonts.badge, fg=D.secondary, bg=D.chrome,
+                           padx=self.px(4), cursor="hand2")
+        version.pack()
+        # 版號按一下：要不要檢查新版本、下載頁面（Windows 沒有選單列；Mac 另外在「說明」選單）
+        version.bind("<Button-1>", self._version_menu)
+        Tooltip(version, tr("gui.version.help"), self)
         # 有新版才出現：跟版號同樣的小框（藍色），按一下用瀏覽器下載
         self.update_badge = tk.Frame(identity, bg=D.accent, padx=1, pady=1, cursor="hand2")
         self.update_label = tk.Label(self.update_badge, font=self.fonts.badge, fg=D.accent, bg=D.chrome,
@@ -398,21 +409,21 @@ class ProcessingView(tk.Frame):
         self.save_btn = ttk.Button(actions, text=tr("gui.btn.save"), style="Dark.TButton", command=self.ask_save)
         self.save_btn.pack(side="left", padx=(self.px(6), 0))
         Tooltip(self.save_btn, tr("gui.btn.save.help"), self)
-        self.auto_btn = ttk.Button(actions, text=tr("gui.btn.recommended"), style="Prominent.TButton",
+        self.auto_btn = ttk.Button(actions, text=tr("gui.btn.recommended"), style="Dark.TButton",
                                    command=self.apply_recommended)
         self.auto_btn.pack(side="left", padx=(self.px(6), 0))
         Tooltip(self.auto_btn, tr("gui.btn.recommended.help"), self)
 
         # 中間：比較切換與檔名
         middle = tk.Frame(bar, bg=D.chrome)
-        middle.pack(side="left", expand=True)
+        middle.pack(side="left", expand=True, padx=(self.px(12), 0))
         self.view_seg = Segmented(middle, self, [("original", tr("gui.view.original")),
                                                  ("previous", tr("gui.view.previous")),
                                                  ("current", tr("gui.view.current")),
                                                  ("compare", tr("gui.view.compare"))], self.view_var)
         Tooltip(self.view_seg.labels["compare"], tr("gui.view.compare.help"), self)
         self.view_seg.pack(side="left")
-        self.doc_title = tk.Label(middle, font=self.fonts.ui, fg=D.secondary, bg=D.chrome)
+        self.doc_title = tk.Label(middle, font=self.fonts.target, fg=D.secondary, bg=D.chrome)
         self.doc_title.pack(side="left", padx=self.px(14))
         # 檔名放不下時從後面截掉加「…」（標籤不會自己縮，放不下會兩頭被切掉）
         self._top_parts = (bar, identity, actions)
@@ -424,17 +435,88 @@ class ProcessingView(tk.Frame):
         bar.pack(side="bottom", fill="x")
         bar.pack_propagate(False)
         tk.Frame(self, bg=D.separator, height=1).pack(side="bottom", fill="x")
-        self.progress = ttk.Progressbar(bar, style="Dark.Horizontal.TProgressbar", length=self.px(120),
-                                        mode="determinate", maximum=1.0)
+        self.progress = StageTrack(bar, self, STAGES, D.chrome)
         self.progress.pack(side="left", padx=(self.px(14), 0))
+        zooms = tk.Frame(bar, bg=D.chrome)
+        zooms.pack(side="right", padx=(0, self.px(8)))
+        mod = "⌘" if IS_MAC else "Ctrl+"
+        for key, shortcut, command in (("gui.menu.fit", "0", lambda: self.canvas.fit()),
+                                       ("gui.menu.actual", "1", lambda: self.canvas.set_zoom(1.0))):
+            b = tk.Label(zooms, text=tr(key), font=self.fonts.small, fg=D.secondary, bg=D.chrome, cursor="hand2",
+                         padx=self.px(7))
+            b.pack(side="left", fill="y")
+            b.bind("<Button-1>", lambda _e, c=command: c())
+            b.bind("<Enter>", lambda _e, b=b: b.configure(fg=D.label, bg=D.control))
+            b.bind("<Leave>", lambda _e, b=b: b.configure(fg=D.secondary, bg=D.chrome))
+            Tooltip(b, mod + shortcut, self)
         self.summary = tk.Label(bar, font=self.fonts.small, fg=D.label, bg=D.chrome)
-        self.summary.pack(side="right", padx=self.px(14))
+        self.summary.pack(side="right", padx=self.px(8))
         self.status = tk.Label(bar, font=self.fonts.small, fg=D.secondary, bg=D.chrome, anchor="w")
         self.status.pack(side="left", fill="x", expand=True, padx=self.px(8))
 
+    def _panel_width(self) -> float:
+        """右側面板寬度（未乘縮放），拖曳調整過的記在設定檔 panel_width。"""
+        D = Darkroom
+        try:
+            w = float(load_settings().get("panel_width", D.panel_width))
+        except (TypeError, ValueError):
+            w = D.panel_width
+        return max(D.panel_width, min(D.panel_max, w))
+
+    def set_panel_width(self, width: float, save: bool = True) -> None:
+        width = max(Darkroom.panel_width, min(Darkroom.panel_max, float(width)))
+        self.panel_outer.configure(width=self.px(width))
+        if save:
+            save_settings(panel_width=round(width))
+
+    def _build_panel_handle(self, body: tk.Frame) -> None:
+        """面板左邊的分隔線，可以拖曳調整面板寬度；雙擊回到預設。"""
+        D = Darkroom
+        handle = tk.Frame(body, bg=D.chrome, width=self.px(5), cursor="sb_h_double_arrow")
+        handle.pack(side="right", fill="y")
+        tk.Frame(handle, bg=D.separator, width=1).pack(side="left", fill="y")
+        state = {"width": self._panel_width()}
+
+        def drag(e: tk.Event) -> None:
+            right = self.panel_outer.winfo_rootx() + self.panel_outer.winfo_width()
+            room = (body.winfo_width() - self.px(400)) / self._scale        # 至少留 400 px 給影像
+            state["width"] = min((right - e.x_root) / self._scale, max(D.panel_width, room))
+            self.set_panel_width(state["width"], save=False)
+
+        def reset(_event: tk.Event) -> None:
+            state["width"] = D.panel_width
+            self.set_panel_width(D.panel_width)
+
+        handle.bind("<B1-Motion>", drag)
+        handle.bind("<ButtonRelease-1>", lambda _e: self.set_panel_width(state["width"]))
+        handle.bind("<Double-Button-1>", reset)
+        handle.bind("<Enter>", lambda _e: handle.configure(bg=D.separator_strong))
+        handle.bind("<Leave>", lambda _e: handle.configure(bg=D.chrome))
+
+    def _version_menu(self, event: tk.Event) -> None:
+        D = Darkroom
+        menu = tk.Menu(self, tearoff=False, bg=D.group_header, fg=D.label, activebackground=D.selection,
+                       activeforeground=D.label, selectcolor=D.accent, bd=0, font=self.fonts.ui)
+        menu.add_checkbutton(label=tr("gui.menu.check_updates"), variable=self.update_check_var)
+        menu.add_command(label=tr("gui.menu.releases"), command=lambda: webbrowser.open(update.RELEASES_URL))
+        menu.tk_popup(event.x_root, event.y_root)
+
+    def _slider(self, parent: tk.Frame, key: str, variable: tk.Variable, lo: float, hi: float,
+                fmt: Callable[[float], str], step: float = 1) -> ParameterSlider:
+        """滑桿列，滑鼠停在上面有說明（gui.tip.*）。"""
+        s = ParameterSlider(parent, self, tr(f"gui.slider.{key}"), variable, lo, hi, fmt, step)
+        s.pack(fill="x", pady=(0, self.px(6)))
+        Tooltip(s, tr(f"gui.tip.{key}"), self)
+        return s
+
+    def _toggle(self, parent: tk.Frame, key: str, variable: tk.BooleanVar, top: int = 2) -> None:
+        t = ParameterToggle(parent, self, tr(f"gui.toggle.{key}"), variable)
+        t.pack(fill="x", pady=(self.px(top), self.px(4)))
+        Tooltip(t, tr(f"gui.tip.{key}"), self)
+
     def _build_panel(self, body: tk.Frame) -> None:
         D = Darkroom
-        outer = tk.Frame(body, bg=D.panel, width=self.px(D.panel_width))
+        outer = self.panel_outer = tk.Frame(body, bg=D.chrome, width=self.px(self._panel_width()))
         outer.pack(side="right", fill="y")
         outer.pack_propagate(False)
         # 小預覽固定在最上面，不跟著下面的參數捲動
@@ -444,21 +526,23 @@ class ProcessingView(tk.Frame):
         self.loupe.pack(fill="x")
         self.apply_btn = ttk.Button(outer, text=tr("gui.btn.apply_all"), style="Prominent.TButton",
                                     command=self.apply_changes)
-        self.apply_btn.pack(fill="x", padx=self.px(14), pady=self.px(8))
+        self.apply_btn.pack(fill="x", padx=self.px(8), pady=self.px(8))
         Tooltip(self.apply_btn, tr("gui.btn.apply_all.help"), self)
         tk.Frame(outer, bg=D.separator, height=1).pack(fill="x")
-        canvas = tk.Canvas(outer, bg=D.panel, highlightthickness=0, bd=0)
+        canvas = tk.Canvas(outer, bg=D.chrome, highlightthickness=0, bd=0)
         scrollbar = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview, style="Dark.Vertical.TScrollbar")
         canvas.configure(yscrollcommand=scrollbar.set)
         canvas.pack(side="left", fill="both", expand=True)
-        panel = tk.Frame(canvas, bg=D.panel)
+        panel = tk.Frame(canvas, bg=D.chrome)
         window = canvas.create_window((0, 0), window=panel, anchor="nw")
         self.panel_canvas = canvas
 
         def relayout(_event: object = None) -> None:
-            canvas.itemconfigure(window, width=canvas.winfo_width())
+            scrolls = panel.winfo_reqheight() > canvas.winfo_height() > 1
+            # 捲軸放在卡片右邊的留白裡，上下兩區的卡片才會一樣寬
+            canvas.itemconfigure(window, width=outer.winfo_width() if scrolls else canvas.winfo_width())
             canvas.configure(scrollregion=(0, 0, 0, panel.winfo_reqheight()))
-            if panel.winfo_reqheight() > canvas.winfo_height() > 1:
+            if scrolls:
                 scrollbar.pack(side="right", fill="y", before=canvas)
             else:
                 scrollbar.pack_forget()
@@ -478,26 +562,25 @@ class ProcessingView(tk.Frame):
         grid = tk.Frame(group.body, bg=D.panel)
         grid.pack(fill="x", pady=(self.px(8), 0))
         self.geometry_buttons = []
-        for i, (label, cmd) in enumerate((("gui.btn.rotate_left", lambda: self.rotate(1)),
-                                          ("gui.btn.rotate_right", lambda: self.rotate(-1)),
-                                          ("gui.btn.flip_h", lambda: self.flip(True)),
-                                          ("gui.btn.flip_v", lambda: self.flip(False)))):
-            b = ttk.Button(grid, text=tr(label), style="Dark.TButton", command=cmd)
-            b.grid(row=i // 2, column=i % 2, sticky="ew", padx=(0 if i % 2 == 0 else self.px(3), 0), pady=self.px(2))
+        for i, (icon, cmd) in enumerate((("rotate_left", lambda: self.rotate(1)),
+                                         ("rotate_right", lambda: self.rotate(-1)),
+                                         ("flip_h", lambda: self.flip(True)),
+                                         ("flip_v", lambda: self.flip(False)))):
+            b = IconButton(grid, self, icon, tr(f"gui.btn.{icon}"), cmd)
+            b.grid(row=0, column=i, sticky="ew", padx=(self.px(4) if i else 0, 0))
+            grid.columnconfigure(i, weight=1, uniform="g")
             self.geometry_buttons.append(b)
-        grid.columnconfigure(0, weight=1, uniform="g")
-        grid.columnconfigure(1, weight=1, uniform="g")
         row = tk.Frame(group.body, bg=D.panel)
         row.pack(fill="x", pady=(self.px(4), 0))
         self.crop_btn = ttk.Button(row, text=tr("gui.btn.crop"), style="Dark.TButton", command=self.toggle_crop)
-        self.crop_btn.pack(side="left")
+        self.crop_btn.pack(side="left", fill="x", expand=True)
         Tooltip(self.crop_btn, tr("gui.btn.crop.help"), self)
         self.apply_crop_btn = ttk.Button(row, text=tr("gui.btn.apply_crop"), style="Prominent.TButton",
                                          command=self.apply_crop)
         self.apply_crop_btn.pack(side="left", padx=(self.px(4), 0))
         self.reset_geo_btn = ttk.Button(row, text=tr("gui.btn.reset_geometry"), style="Dark.TButton",
                                         command=self.reset_geometry)
-        self.reset_geo_btn.pack(side="right")
+        self.reset_geo_btn.pack(side="right", fill="x", expand=True, padx=(self.px(4), 0))
         Tooltip(self.reset_geo_btn, tr("gui.btn.reset_geometry.help"), self)
         self.suggest_crop_btn = ttk.Button(group.body, text=tr("gui.btn.suggest_crop"), style="Dark.TButton",
                                            command=self.suggest_crop)
@@ -505,37 +588,25 @@ class ProcessingView(tk.Frame):
         Tooltip(self.suggest_crop_btn, tr("gui.btn.suggest_crop.help"), self)
 
         group = PanelGroup(panel, self, "processing", tr("gui.group.processing"), tr("gui.group.processing.info"))
-        ParameterToggle(group.body, self, tr("gui.toggle.background"), self.v["background_enabled"]).pack(
-            fill="x", pady=self.px(2))
-        color_var = self.compose_color_var if self.composer is not None else self.v["color_enabled"]
-        ParameterToggle(group.body, self, tr("gui.toggle.color"), color_var).pack(fill="x", pady=self.px(2))
-        ParameterToggle(group.body, self, tr("gui.toggle.denoise"), self.v["denoise_enabled"]).pack(
-            fill="x", pady=(self.px(8), self.px(2)))
-        self.denoise_slider = ParameterSlider(group.body, self, tr("gui.slider.denoise"), self.v["denoise"], 0, 100,
-                                              pct, 1)
-        self.denoise_slider.pack(fill="x", pady=(0, self.px(4)))
-        ParameterToggle(group.body, self, tr("gui.toggle.detail"), self.v["detail_enabled"]).pack(
-            fill="x", pady=(self.px(8), self.px(2)))
-        self.stars_slider = ParameterSlider(group.body, self, tr("gui.slider.stars"), self.v["stars"], 0, 100, pct, 1)
-        self.stars_slider.pack(fill="x", pady=(0, self.px(4)))
-        self.sharpen_slider = ParameterSlider(group.body, self, tr("gui.slider.sharpen"), self.v["sharpen"], 0, 100,
-                                              pct, 1)
-        self.sharpen_slider.pack(fill="x")
+        v = self.v
+        self._toggle(group.body, "background", v["background_enabled"])
+        self._toggle(group.body, "color", self.compose_color_var if self.composer is not None else v["color_enabled"])
+        self._toggle(group.body, "denoise_on", v["denoise_enabled"])
+        self.denoise_slider = self._slider(group.body, "denoise", v["denoise"], 0, 100, pct)
+        self._toggle(group.body, "detail", v["detail_enabled"], 6)
+        self.stars_slider = self._slider(group.body, "stars", v["stars"], 0, 100, pct)
+        self.sharpen_slider = self._slider(group.body, "sharpen", v["sharpen"], 0, 100, pct)
 
         group = PanelGroup(panel, self, "stretch", tr("gui.group.stretch"), tr("gui.group.stretch.info"))
-        ParameterSlider(group.body, self, tr("gui.slider.stretch"), self.v["stretch"], 0, 100, pct, 1).pack(
-            fill="x", pady=(0, self.px(4)))
-        ParameterSlider(group.body, self, tr("gui.slider.sky"), self.v["sky"], 2, 30, lambda v: f"{v:.1f}%", 0.5).pack(
-            fill="x", pady=(0, self.px(6)))
-        ParameterSlider(group.body, self, tr("gui.slider.bg_color"), self.v["bg_color"], 0, 100, pct, 1).pack(
-            fill="x", pady=(0, self.px(6)))
-        ParameterToggle(group.body, self, tr("gui.toggle.linked"), self.v["linked"]).pack(fill="x", pady=self.px(2))
+        self._slider(group.body, "stretch", v["stretch"], 0, 100, pct)
+        self._slider(group.body, "sky", v["sky"], 2, 30, lambda x: f"{x:.1f}%", 0.5)
+        self._slider(group.body, "bg_color", v["bg_color"], 0, 100, pct)
+        self._toggle(group.body, "linked", v["linked"])
 
         group = PanelGroup(panel, self, "finishing", tr("gui.group.finishing"), tr("gui.group.finishing.info"))
         for key, lo, hi, fmt in (("exposure", -100, 100, signed), ("contrast", -100, 100, signed),
                                  ("saturation", 0, 200, pct), ("green_removal", 0, 100, pct)):
-            ParameterSlider(group.body, self, tr(f"gui.slider.{key}"), self.d[key], lo, hi, fmt, 1).pack(
-                fill="x", pady=(0, self.px(4)))
+            self._slider(group.body, key, self.d[key], lo, hi, fmt)
         tk.Label(group.body, text=tr("gui.curves"), font=self.fonts.small, fg=D.secondary, bg=D.panel).pack(
             anchor="w", pady=(self.px(6), self.px(3)))
         self.curve_editor = CurveEditor(group.body, self, self._curves_changed)
@@ -567,10 +638,10 @@ class ProcessingView(tk.Frame):
             combo.bind("<<ComboboxSelected>>", lambda _e, k=i, cb=combo: self._compose_source_changed(k, cb.current()))
             combo.pack(fill="x")
             self.compose_combos.append(combo)
-            ParameterSlider(group.body, self, tr("gui.slider.compose_strength"), self.compose_strength_vars[i],
-                            0, 300, pct, 5).pack(fill="x", pady=(self.px(4), 0))
-        ParameterSlider(group.body, self, tr("gui.slider.palette"), self.compose_palette_var, 0, 100, pct, 5).pack(
-            fill="x", pady=(self.px(12), 0))
+            tk.Frame(group.body, bg=D.panel, height=self.px(4)).pack()
+            self._slider(group.body, "compose_strength", self.compose_strength_vars[i], 0, 300, pct, 5)
+        tk.Frame(group.body, bg=D.panel, height=self.px(6)).pack()
+        self._slider(group.body, "palette", self.compose_palette_var, 0, 100, pct, 5)
 
     def _compose_source_label(self, index: int) -> str:
         name, filt = self.compose_paths[index].name, self.compose_filters[index]
@@ -622,10 +693,13 @@ class ProcessingView(tk.Frame):
         self.canvas.zoom, self.canvas.cx, self.canvas.cy = view
         self.loupe.size, self.loupe.center = looking
         self.region_for = None                          # 小預覽的內容跟著舊元件拆掉了
+        if self.result is not None and self.job is None and not self.has_changes():
+            self.progress.finish()
         self._show_view()
         self.update_idletasks()
         self._relayout_panel()
         self._loupe_moved()
+        self._refresh_summary()                         # 畫布有了大小，縮放比例才是對的
 
     # ------------------------------------------------------------------ 狀態
 
@@ -668,6 +742,13 @@ class ProcessingView(tk.Frame):
         names = [""] if data.ndim == 2 else ["R ", "G ", "B "]
         return f"{sx}, {sy}   {tr(label)} " + "  ".join(f"{n}{v:.4f}" for n, v in zip(names, values))
 
+    @staticmethod
+    def _show_if(widget: tk.Widget, show: bool, **pack: object) -> None:
+        if not show:
+            widget.pack_forget()
+        elif widget.winfo_manager() != "pack":
+            widget.pack(**pack)
+
     def _refresh_all(self) -> None:
         has = self.source is not None
         busy = self.job is not None
@@ -676,6 +757,9 @@ class ProcessingView(tk.Frame):
             b.state(["!disabled"] if has else ["disabled"])
         cropping = has and self.canvas.crop_mode
         self.crop_btn.configure(text=tr("gui.btn.cancel_crop" if cropping else "gui.btn.crop"))
+        # 「套用裁切」只在框選時出現，免得跟「套用到整張」搞混；沒有覆蓋率圖就不用放「依覆蓋率建議裁切」
+        self._show_if(self.apply_crop_btn, cropping, side="left", fill="x", expand=True, padx=(self.px(4), 0))
+        self._show_if(self.suggest_crop_btn, self.coverage is not None, fill="x", pady=(self.px(4), 0))
         self.apply_crop_btn.state(["!disabled"] if cropping and self.canvas.crop_box is not None else ["disabled"])
         self.reset_geo_btn.state(["!disabled"] if has and not self.geometry.is_identity() else ["disabled"])
         self.suggest_crop_btn.state(["!disabled"] if has and self._suggested_display_box() is not None
@@ -685,7 +769,7 @@ class ProcessingView(tk.Frame):
         if has:
             self.empty.place_forget()
         else:
-            self.empty.place(relx=0.5, rely=0.45, anchor="center")
+            self.empty.place(relwidth=1, relheight=1)
         if self.composer is not None:
             stems = [self.compose_paths[c.source].stem for c in self.compose_settings.channels if c.source >= 0]
             self._set_doc_title(_compose_title(self.compose_settings.preset, stems))
@@ -744,7 +828,7 @@ class ProcessingView(tk.Frame):
             return
         self._cancel_job()
         self.set_status("gui.status.opening_many", n=len(paths))
-        self.progress.configure(value=0)
+        self.progress.set(None)
 
         events = self.events  # 同 open_image
 
@@ -875,7 +959,7 @@ class ProcessingView(tk.Frame):
             return
         self._cancel_job()
         self.set_status("gui.status.opening", name=path.name)
-        self.progress.configure(value=0)
+        self.progress.set(None)
 
         events = self.events  # 背景工作只抓需要的東西：View 關掉後不會在背景執行緒裡被釋放
 
@@ -963,6 +1047,8 @@ class ProcessingView(tk.Frame):
         if on:
             self.view_var.set("original")
             self.set_status("gui.status.crop")
+        elif self.job is None:
+            self.set_status("gui.status.pending" if self.has_changes() else "stage.done")
         self._refresh_all()
 
     def apply_crop(self) -> None:
@@ -1077,6 +1163,7 @@ class ProcessingView(tk.Frame):
         if not self.has_changes():            # 改回套用過的設定：直接換回整張結果
             self.current, self.current_is_full = self.result, True
             self.set_status("stage.done")
+            self.progress.finish()
             self._show_view()
             self._refresh_all()
             return
@@ -1088,6 +1175,7 @@ class ProcessingView(tk.Frame):
         job = self.preview_job = _Job(self.generation)
         settings, events, quick, processor = self._effective_settings(), self.events, self.quick, self.processor
         self.set_status("gui.status.pending")
+        self.progress.set(None)
 
         def work() -> None:
             try:
@@ -1232,7 +1320,8 @@ class ProcessingView(tk.Frame):
         events, quick, processor, lock = self.events, self.quick, self.processor, self._busy_lock  # 同上
 
         def progress(fraction: float, message: object) -> None:
-            events.put(("progress", job.generation, fraction, str(message)))
+            stage = getattr(message, "key", "").removeprefix("stage.")
+            events.put(("progress", job.generation, "stretch" if stage == "palette" else stage, str(message)))
 
         def work() -> None:
             try:
@@ -1261,7 +1350,7 @@ class ProcessingView(tk.Frame):
             self.job = None
             hint = self._suggested_display_box() is not None and not self.canvas.crop_mode
             self.set_status("gui.status.done_coverage" if hint else "gui.status.done", s=f"{elapsed:.1f}")
-            self.progress.configure(value=1.0)
+            self.progress.finish()
         else:
             self.set_status("gui.status.quick")
         self.current, self.current_is_full = result, full
@@ -1307,7 +1396,7 @@ class ProcessingView(tk.Frame):
                     self._recomposed(*ev[1:])
                 elif kind == "progress":
                     if ev[1] == self.generation:
-                        self.progress.configure(value=ev[2])
+                        self.progress.set(ev[2]) if ev[2] != "done" else self.progress.finish()
                         self.status.configure(text=ev[3])
                 elif kind == "result":
                     self._result(*ev[1:])
@@ -1440,10 +1529,10 @@ class ProcessingView(tk.Frame):
             if width <= 1:                         # 還沒排版好：先放完整的，排好後 <Configure> 會再來
                 self.doc_title.configure(text=text)
                 return
-            # 左右邊界各 14、檔名兩側各 14，再留 4 px
+            # 左右邊界各 14、檔名兩側各 14、切換鈕左邊 12，再留 4 px
             room = (width - identity.winfo_reqwidth() - actions.winfo_reqwidth() - self.view_seg.winfo_reqwidth()
-                    - self.px(14) * 4 - self.px(4))
-            self.doc_title.configure(text=_ellipsize(text, self.fonts.ui, room))
+                    - self.px(14) * 4 - self.px(16))
+            self.doc_title.configure(text=_ellipsize(text, self.fonts.target, room))
         except (tk.TclError, AttributeError):
             pass
 
@@ -1468,6 +1557,9 @@ class ProcessingView(tk.Frame):
 
 
 def _build_menubar(root: tk.Tk, view: ProcessingView) -> None:
+    """Mac 的選單列。Windows 不放：原生選單列沒辦法變深色，同樣的功能在按鈕、狀態列與版號選單裡。"""
+    if not IS_MAC:
+        return
     menubar = tk.Menu(root)
     if IS_MAC:
         app_menu = tk.Menu(menubar, name="apple", tearoff=False)

@@ -15,8 +15,8 @@ from .display import IDENTITY, ToneCurves, curve_values
 from .i18n import tr
 
 CHANNELS = ("master", "red", "green", "blue")
-CHANNEL_COLOR = {"master": "#ebebeb", "red": "#ff6961", "green": "#7ee081", "blue": "#6ab0ff"}
-HIST_COLOR = {"master": "#4a4a4a", "red": "#5a2e2e", "green": "#2e5a33", "blue": "#2e405a"}
+CHANNEL_COLOR = {"master": "#e6edf6", "red": "#ff7a73", "green": "#6fdc9a", "blue": "#6ab0ff"}
+HIST_COLOR = {"master": "#34455d", "red": "#53292f", "green": "#1f4a38", "blue": "#234066"}
 
 
 class CurveEditor(tk.Frame):
@@ -29,11 +29,12 @@ class CurveEditor(tk.Frame):
         self.hist: dict[str, np.ndarray] = {}
         Segmented(self, app, [(k, tr(f"gui.curve.{k}")) for k in CHANNELS], self.channel, stretch=True).pack(
             fill="x", pady=(0, app.px(6)))
-        size = app.px(260)
+        size = app.px(240)
         self.size = size
         self.pad = app.px(6)
-        self.canvas = tk.Canvas(self, width=size, height=size, bg="#1a1a1a", highlightthickness=0)
-        self.canvas.pack()
+        self.canvas = tk.Canvas(self, width=size, height=size, bg=Darkroom.chrome, highlightthickness=0)
+        self.canvas.pack(fill="x")
+        self.canvas.bind("<Configure>", self._resized)
         self._drag: int | None = None
         self.canvas.bind("<ButtonPress-1>", self._press)
         self.canvas.bind("<B1-Motion>", self._move)
@@ -41,6 +42,14 @@ class CurveEditor(tk.Frame):
         self.canvas.bind("<Double-Button-1>", self._double)
         _trace(self, self.channel, self.redraw)
         self.redraw()
+
+    def _resized(self, event: tk.Event) -> None:
+        """跟著面板寬度變大，維持正方形（面板拉很寬時不再變大）。"""
+        size = min(event.width, self.app.px(420))
+        if size != self.size:
+            self.size = size
+            self.canvas.configure(height=size)
+            self.redraw()
 
     # ------------------------------------------------------------------ 資料
 
@@ -144,9 +153,9 @@ class CurveEditor(tk.Frame):
                     c.create_rectangle(p + i * bw, p + (1 - v) * span, p + (i + 1) * bw, p + span,
                                        fill=HIST_COLOR[ch], outline="")
         for k in (0.25, 0.5, 0.75):
-            c.create_line(p + k * span, p, p + k * span, p + span, fill="#2c2c2c")
-            c.create_line(p, p + k * span, p + span, p + k * span, fill="#2c2c2c")
-        c.create_line(p, p + span, p + span, p, fill="#333333", dash=(2, 3))
+            c.create_line(p + k * span, p, p + k * span, p + span, fill=Darkroom.separator)
+            c.create_line(p, p + k * span, p + span, p + k * span, fill=Darkroom.separator)
+        c.create_line(p, p + span, p + span, p, fill=Darkroom.separator_strong, dash=(2, 3))
         xs = np.linspace(0, 1, 129)
         ys = curve_values(self._points(), xs)
         coords = []
@@ -156,4 +165,4 @@ class CurveEditor(tk.Frame):
         r = self.app.px(4)
         for x, y in self._points():
             sx, sy = self._to_screen(x, y)
-            c.create_oval(sx - r, sy - r, sx + r, sy + r, fill="#1a1a1a", outline=CHANNEL_COLOR[ch], width=2)
+            c.create_oval(sx - r, sy - r, sx + r, sy + r, fill=Darkroom.chrome, outline=CHANNEL_COLOR[ch], width=2)

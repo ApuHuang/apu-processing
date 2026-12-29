@@ -149,9 +149,9 @@ class ImageCanvas(tk.Canvas):
         self.crop_box: tuple[float, float, float, float] | None = None
         self.on_crop_change: Callable[[], None] | None = None
         self._crop_start: tuple[float, float] | None = None
-        self._crop_item = self.create_rectangle(0, 0, 0, 0, outline="#ffcc44", width=2, dash=(6, 4), state="hidden")
+        self._crop_item = self.create_rectangle(0, 0, 0, 0, outline=Darkroom.beta, width=2, dash=(6, 4), state="hidden")
         self.marker: tuple[float, float, float, float] | None = None    # 小預覽正在看的範圍（影像座標）
-        self._marker_item = self.create_rectangle(0, 0, 0, 0, outline=Darkroom.label, width=1, state="hidden")
+        self._marker_item = self.create_rectangle(0, 0, 0, 0, outline=Darkroom.accent, width=1, state="hidden")
         self.on_click: Callable[[float, float], None] | None = None     # 點一下（沒有拖曳）影像上的位置
         self._split_item = self.create_line(0, 0, 0, 0, fill=Darkroom.label, width=2, state="hidden")
         self._labels: list[tuple[int, int]] = []   # 對照兩邊的名稱：（底色框, 文字）
