@@ -68,6 +68,19 @@ def _load_fits(path: Path) -> tuple[np.ndarray, fits.Header]:
     return data, header
 
 
+def is_undebayered(image: np.ndarray, header: fits.Header) -> bool:
+    """彩色相機還沒解拜耳的單張（header 有 BAYERPAT，而且四個 2×2 位置的亮度真的不一樣）。
+    只看 header 不夠：從單張抽出來的單色影像可能還留著 BAYERPAT，但沒有棋盤格。"""
+    if image.ndim != 2 or not str(header.get("BAYERPAT", "")).strip() or min(image.shape) < 64:
+        return False
+    cells = [image[a::2, b::2][::3, ::3] for a in (0, 1) for b in (0, 1)]
+    medians = np.array([float(np.median(c)) for c in cells])
+    sigma = max(1.4826 * float(np.median(np.abs(c - m))) for c, m in zip(cells, medians))
+    error = 1.2533 * sigma / cells[0].size ** 0.5          # 中位數的抽樣誤差
+    spread = float(np.ptp(medians))
+    return spread > 10 * error and spread > 0.005 * abs(float(medians.mean()))
+
+
 def _load_tiff(path: Path) -> tuple[np.ndarray, fits.Header]:
     import tifffile
 

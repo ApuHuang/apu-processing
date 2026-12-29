@@ -333,3 +333,120 @@ def test_language_callback_and_hidden_switch(tk_root, tmp_path, monkeypatch):
     del hidden
     gc.collect()
     set_language("zh")
+
+
+def _shown(canvas):
+    """畫布目前畫出來的像素 (H, W, 3)。"""
+    canvas.render()
+    from PIL import ImageTk
+    return np.asarray(ImageTk.getimage(canvas._photo).convert("RGB"))
+
+
+def _event(x, y):
+    e = tk.Event()
+    e.x, e.y = x, y
+    return e
+
+
+def test_canvas_compare_split_and_quick_zoom(tk_root):
+    from apu_processing.canvas import ImageCanvas
+    from apu_processing.display import DisplayAdjustments
+
+    c = ImageCanvas(tk_root, None)
+    c.pack(fill="both", expand=True)
+    tk_root.update()
+    try:
+        w, h = c.winfo_width(), c.winfo_height()
+        c.set_image(np.full((3, h // 2, w // 2), 0.8, np.float32), pixel_scale=2)       # 右邊是縮圖（快速預覽）
+        c.set_compare(np.full((3, h // 2 * 2, w // 2 * 2), 0.2, np.float32), 1.0, DisplayAdjustments(), ("A", "B"))
+        px = _shown(c)
+        assert px[h // 2, w // 4, 0] == 51 and px[h // 2, w * 3 // 4, 0] == 204
+        c._press(_event(w // 2, 50))                       # 抓住分割線往左拖：不是平移
+        c._motion(_event(w // 4, 50))
+        c._release(_event(w // 4, 50))
+        assert abs(c.split - 0.25) < 0.01 and c.zoom is None
+        px = _shown(c)
+        assert px[h // 2, w // 8, 0] == 51 and px[h // 2, w // 2, 0] == 204
+        c.set_adjustments(DisplayAdjustments(exposure=-1.0))        # 成品微調只影響右邊
+        px = _shown(c)
+        assert px[h // 2, w // 8, 0] == 51 and px[h // 2, w // 2, 0] == 102
+        c.set_image(np.full((3, h, w), 0.5, np.float32))            # 換圖就離開對照
+        assert not c.comparing
+
+        # 轉滾輪：先粗略、停手後補精細，兩者位置一致
+        ramp = np.repeat(np.repeat(np.linspace(0, 1, 3000, dtype=np.float32)[None, None], 2000, 1), 3, 0)
+        c.adjust = DisplayAdjustments()
+        c.set_image(ramp, keep_view=False)
+        c.zoom_at(w / 3, h / 2, 1.3)
+        assert c._refine_job is not None
+        c.render(quick=True)
+        from PIL import ImageTk
+        rough = np.asarray(ImageTk.getimage(c._photo).convert("RGB")).astype(int)
+        fine = _shown(c).astype(int)
+        assert np.abs(rough - fine).max() <= 2
+        _wait(tk_root, lambda: c._refine_job is None, 5)
+    finally:
+        c.destroy()
+
+
+def test_compare_view_and_pixel_values(view, tk_root, tmp_path):
+    view.open_image(_fits(tmp_path))
+    _wait(tk_root, lambda: view.current is not None and view.current_is_full and view.job is None)
+    view.view_var.set("compare")
+    tk_root.update()
+    c = view.canvas
+    assert c.comparing and c._left.full is view.original_display and c.full is view.current.display
+    before = c._left.adjust
+    view.d["saturation"].set(150)
+    assert c._left.adjust is before and c._layer.adjust.saturation == 1.5
+    # 右半邊是處理後的值、左半邊是原始值；座標是原始檔的
+    x, y = c.to_screen(W * 0.75 + 0.5, 100.5)
+    c._hover(_event(round(x), round(y)))
+    ix, iy = (int(v) for v in c.hover_point())
+    text = view.summary.cget("text")
+    assert f"{ix}, {iy}" in text and "處理後" in text and f"R {view.current.linear[0, iy, ix]:.4f}" in text
+    x, y = c.to_screen(W * 0.25 + 0.5, 100.5)
+    c._hover(_event(round(x), round(y)))
+    ix, iy = (int(v) for v in c.hover_point())
+    assert f"原始 R {view.source[0, iy, ix]:.4f}" in view.summary.cget("text")
+    c._leave(_event(0, 0))
+    assert "原始" not in view.summary.cget("text")
+    # 翻轉之後，同一個畫面位置換回原始檔座標；重新處理後仍留在對照
+    view.flip(True)
+    _wait(tk_root, lambda: view.current is not None and view.current_is_full and view.job is None)
+    assert view.view_var.get() == "compare" and c.comparing
+    x, y = c.to_screen(10.5, 20.5)
+    c._hover(_event(round(x), round(y)))
+    ix, iy = (int(v) for v in c.hover_point())
+    assert f"{W - 1 - ix}, {iy}" in view.summary.cget("text")
+    view.toggle_crop()
+    assert view.view_var.get() == "original" and not c.comparing
+
+
+def test_open_dialog_types_follow_language(view, monkeypatch):
+    seen = []
+    monkeypatch.setattr(gui.filedialog, "askopenfilenames", lambda **k: seen.append(k["filetypes"]) or ())
+    view.ask_open()
+    set_language("en")
+    view.ask_open()
+    assert [t[0][0] for t in seen] == ["影像", "Images"] and seen[1][-1] == ("All files", "*")
+
+
+def test_undebayered_frames_are_refused(view, tk_root, tmp_path, monkeypatch):
+    from astropy.io import fits
+
+    errors = []
+    monkeypatch.setattr(gui.messagebox, "showerror", lambda *a, **k: errors.append(a))
+    header = fits.Header()
+    header["BAYERPAT"] = "GRBG"
+    flat = 0.1 + _noise((H, W), 2e-3, 3)
+    assert not imageio.is_undebayered(flat, header)            # 只剩 header、沒有棋盤格：照常開
+    raw = flat.copy()
+    raw[::2, 1::2] *= 0.8
+    raw[1::2, ::2] *= 0.7
+    assert imageio.is_undebayered(raw, header) and not imageio.is_undebayered(raw, fits.Header())
+    path = tmp_path / "light.fits"
+    imageio.save_fits(path, raw, header)
+    view.open_image(path)
+    _wait(tk_root, lambda: errors, 30)
+    assert "解拜耳" in errors[0][1] and view.source is None

@@ -99,6 +99,25 @@ def displayed_box_to_source(box: tuple[float, float, float, float], g: Geometry,
     return clamp_box((cx0 + min(xs), cy0 + min(ys), cx0 + max(xs), cy0 + max(ys)), source_size[0], source_size[1])
 
 
+def displayed_pixel_to_source(x: int, y: int, g: Geometry, source_size: tuple[int, int]) -> tuple[int, int]:
+    """顯示中影像的一個像素 → 原始檔的像素座標（0 起算、左上原點）。"""
+    w, h = source_size
+    cx0 = cy0 = 0
+    if g.crop is not None:
+        cx0, cy0, cx1, cy1 = g.crop
+        w, h = cx1 - cx0, cy1 - cy0
+    turns = g.quarter_turns % 4
+    cw, ch = (h, w) if turns % 2 else (w, h)
+    if g.flip_v:
+        y = ch - 1 - y
+    if g.flip_h:
+        x = cw - 1 - x
+    for _ in range(turns):
+        x, y = ch - 1 - y, x
+        cw, ch = ch, cw
+    return cx0 + x, cy0 + y
+
+
 def source_box_to_displayed(box: tuple[float, float, float, float], g: Geometry,
                             source_size: tuple[int, int]) -> tuple[int, int, int, int] | None:
     """原始檔座標的框 → 顯示中影像上的框（displayed_box_to_source 的反方向）。框跟目前的裁切範圍沒有交集就回傳 None。"""

@@ -37,3 +37,15 @@ def test_source_box_maps_to_displayed_and_back():
         assert geometry.displayed_box_to_source(shown, g, (60, 40)) == box, (crop, turns, fh, fv)
     # 跟目前的裁切沒有交集
     assert geometry.source_box_to_displayed((52, 0, 60, 40), Geometry((5, 3, 50, 37)), (60, 40)) is None
+
+
+def test_displayed_pixel_maps_back_to_the_source_pixel():
+    """每種裁切、旋轉、翻轉的組合，畫面上的像素都要對回原始檔的同一個像素。"""
+    h, w = 60, 90
+    src = np.arange(h * w, dtype=np.float32).reshape(h, w)
+    for crop, turns, fh, fv in itertools.product((None, (10, 5, 70, 45)), range(4), (False, True), (False, True)):
+        g = Geometry(crop=crop, quarter_turns=turns, flip_h=fh, flip_v=fv)
+        shown = geometry.apply(src, g)
+        for x, y in ((0, 0), (3, 7), (shown.shape[1] - 1, shown.shape[0] - 1)):
+            sx, sy = geometry.displayed_pixel_to_source(x, y, g, (w, h))
+            assert src[sy, sx] == shown[y, x]

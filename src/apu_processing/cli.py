@@ -12,7 +12,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from . import __version__, display, imageio, pipeline
-from .i18n import APP_NAME, LANGUAGES, set_language
+from .i18n import APP_NAME, LANGUAGES, set_language, tr
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -68,6 +68,9 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     set_language(args.lang)
     image, header = imageio.load_image(Path(args.input))
+    if imageio.is_undebayered(image, header):
+        print(tr("msg.undebayered", name=Path(args.input).name), file=sys.stderr)
+        return 2
     settings = settings_from_args(args)
     adjust = display.DisplayAdjustments(exposure=args.exposure, contrast=args.contrast,
                                         saturation=args.saturation, green_removal=args.green_removal)

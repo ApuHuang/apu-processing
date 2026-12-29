@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -57,6 +58,8 @@ def build() -> Path:
         "--workpath", str(BUILD),
         "--specpath", str(BUILD),
     ]
+    if sys.platform == "win32":
+        args += ["--version-file", str(version_file())]
     if IS_MAC:
         args += ["--osx-bundle-identifier", "tw.apu-astrophotography.apu-processing"]
     for mod in EXCLUDES:
@@ -67,6 +70,22 @@ def build() -> Path:
         set_bundle_info(app)
         return app / "Contents" / "MacOS" / NAME
     return DIST / NAME / f"{NAME}.exe"
+
+
+def version_file() -> Path:
+    """Windows 檔案內容「詳細資料」的產品名稱、版本與說明。"""
+    numbers = tuple(([int(n) for n in re.findall(r"\d+", __version__)] + [0] * 4)[:4])
+    strings = {"CompanyName": "APU Astro", "FileDescription": "APU Processing", "ProductName": "APU Processing",
+               "FileVersion": __version__, "ProductVersion": __version__, "InternalName": NAME,
+               "OriginalFilename": f"{NAME}.exe", "LegalCopyright": "MIT License"}
+    table = ", ".join(f"StringStruct({k!r}, {v!r})" for k, v in strings.items())
+    BUILD.mkdir(parents=True, exist_ok=True)
+    path = BUILD / "version_info.txt"
+    path.write_text(
+        f"VSVersionInfo(ffi=FixedFileInfo(filevers={numbers}, prodvers={numbers}),\n"
+        f"  kids=[StringFileInfo([StringTable('040904B0', [{table}])]),\n"
+        f"        VarFileInfo([VarStruct('Translation', [1033, 1200])])])\n", encoding="utf-8")
+    return path
 
 
 def set_bundle_info(app: Path) -> None:

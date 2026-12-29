@@ -34,7 +34,7 @@ from .curves import CurveEditor
 from .darkroom import (IS_MAC, Darkroom, Fonts, MetricRow, PanelGroup, ParameterSlider, ParameterToggle,
                        Segmented, Tooltip, dark_title_bar, enable_dpi_awareness, setup_style)
 from .detail import _block_mean
-from .i18n import APP_NAME, LANGUAGES, get_language, set_language, tr
+from .i18n import APP_NAME, LANGUAGES, Msg, get_language, set_language, tr
 from .progress import Cancelled
 from .settings import load_settings, save_settings
 
@@ -43,8 +43,21 @@ ICON = ASSETS / "app.ico"
 OPEN_SHORTCUT = "⌘O" if IS_MAC else "Ctrl+O"
 DEBOUNCE_MS = 300
 QUICK_LIMIT = 1600           # 長邊超過這個就先出快速預覽
-OPEN_TYPES = [("影像", "*.fit *.fits *.fts *.tif *.tiff *.png *.recipe.json"), ("FITS", "*.fit *.fits *.fts"),
-              ("recipe", "*.recipe.json"), ("*", "*")]
+
+
+def _open_types() -> list[tuple[str, str]]:
+    """開檔視窗的檔案類型（名稱跟著目前語言）。"""
+    return [(tr("gui.filetype.images"), "*.fit *.fits *.fts *.tif *.tiff *.png *.recipe.json"),
+            ("FITS", "*.fit *.fits *.fts"), (tr("gui.filetype.recipe"), "*.recipe.json"),
+            (tr("gui.filetype.all"), "*")]
+
+
+def _load(path: Path) -> tuple[np.ndarray, object]:
+    """讀一張影像；還沒解拜耳的單張不處理（當成黑白會有棋盤格），說明要先疊圖。"""
+    image, header = imageio.load_image(path)
+    if imageio.is_undebayered(image, header):
+        raise ValueError(Msg("msg.undebayered", name=path.name))
+    return image, header
 
 
 def _load_coverage(path: Path, given: Path | None) -> np.ndarray | None:
@@ -307,6 +320,7 @@ class ProcessingView(tk.Frame):
         area.pack(side="left", fill="both", expand=True)
         self.canvas = ImageCanvas(area, on_zoom=lambda _z: self._refresh_summary())
         self.canvas.on_crop_change = self._refresh_all
+        self.canvas.on_hover = self._refresh_summary
         self.canvas.pack(fill="both", expand=True)
         self.empty = tk.Frame(area, bg=Darkroom.canvas)
         tk.Label(self.empty, text=APP_NAME, font=self.fonts.hero, fg=Darkroom.label, bg=Darkroom.canvas).pack()
@@ -371,7 +385,9 @@ class ProcessingView(tk.Frame):
         middle.pack(side="left", expand=True)
         self.view_seg = Segmented(middle, self, [("original", tr("gui.view.original")),
                                                  ("previous", tr("gui.view.previous")),
-                                                 ("current", tr("gui.view.current"))], self.view_var)
+                                                 ("current", tr("gui.view.current")),
+                                                 ("compare", tr("gui.view.compare"))], self.view_var)
+        Tooltip(self.view_seg.labels["compare"], tr("gui.view.compare.help"), self)
         self.view_seg.pack(side="left")
         self.doc_title = tk.Label(middle, font=self.fonts.ui, fg=D.secondary, bg=D.chrome)
         self.doc_title.pack(side="left", padx=self.px(14))
@@ -585,12 +601,35 @@ class ProcessingView(tk.Frame):
 
     def _refresh_summary(self) -> None:
         parts = []
+        pixel = self._pixel_text()
+        if pixel:
+            parts.append(pixel)
         if self.canvas.full is not None:
             parts.append(tr("gui.summary.zoom", z=round(self.canvas.current_zoom() * 100)))
         try:
-            self.summary.configure(text="  ".join(parts))
+            self.summary.configure(text="     ".join(parts))
         except tk.TclError:
             pass
+
+    def _pixel_text(self) -> str:
+        """游標所在像素：原始檔的座標（0 起算、左上原點，裁切旋轉後還對得上）與線性值。
+        目前結果是處理後、拉伸前的值；原圖、快速預覽、上次結果（沒留線性資料）顯示原始檔的值。"""
+        point = self.canvas.hover_point()
+        if point is None or self.source is None:
+            return ""
+        x, y = int(point[0]), int(point[1])
+        data, label = self.source, "gui.pixel.original"
+        if (self.view_var.get() in ("current", "compare") and self.current is not None and self.current_is_full
+                and not self.canvas.hover_on_left()):
+            data, label = self.current.linear, "gui.pixel.processed"
+        h, w = data.shape[-2:]
+        if not (0 <= x < w and 0 <= y < h):
+            return ""
+        size = (self.loaded.shape[-1], self.loaded.shape[-2])
+        sx, sy = geometry.displayed_pixel_to_source(x, y, self.geometry, size)
+        values = [data[y, x]] if data.ndim == 2 else data[:, y, x]
+        names = [""] if data.ndim == 2 else ["R ", "G ", "B "]
+        return f"{sx}, {sy}   {tr(label)} " + "  ".join(f"{n}{v:.4f}" for n, v in zip(names, values))
 
     def _refresh_all(self) -> None:
         has = self.source is not None
@@ -632,7 +671,7 @@ class ProcessingView(tk.Frame):
 
     def ask_open(self) -> None:
         paths = filedialog.askopenfilenames(parent=self.root, title=tr("gui.btn.open"), initialdir=self.last_dir(),
-                                            filetypes=OPEN_TYPES)
+                                            filetypes=_open_types())
         if paths:
             self.open_images(paths)
 
@@ -675,7 +714,7 @@ class ProcessingView(tk.Frame):
             try:
                 planes, headers = [], []
                 for p in paths:
-                    image, header = imageio.load_image(p)
+                    image, header = _load(p)
                     planes.append(image)
                     headers.append(header)
                 composer = compose.Composer(planes, [p.name for p in paths])
@@ -804,7 +843,7 @@ class ProcessingView(tk.Frame):
 
         def work() -> None:
             try:
-                image, header = imageio.load_image(path)
+                image, header = _load(path)
                 original = stretch.apply(image, stretch.StretchSettings())
                 cov = coverage.combine([_load_coverage(path, coverage_path)], image.shape[-2:])
                 events.put(("opened", path, image, header, original,
@@ -851,7 +890,8 @@ class ProcessingView(tk.Frame):
             self.quick.set_source(small[0] if image.ndim == 2 else small, small_mask)
         self.canvas.set_crop_mode(False)
         self.canvas.set_image(self.original_display, keep_view=keep_view)
-        self.view_var.set("current")
+        if self.view_var.get() != "compare":
+            self.view_var.set("current")
         self._refresh_all()
         self._start_processing(quick_first=True)
 
@@ -1025,7 +1065,11 @@ class ProcessingView(tk.Frame):
             return
         self.canvas.adjust = adj
         self.canvas.set_image(img, keep_view=True, pixel_scale=scale)
+        if mode == "compare" and self.current is not None:
+            self.canvas.set_compare(self.original_display, 1.0, display.DisplayAdjustments(),
+                                    (tr("gui.compare.before"), tr("gui.compare.after")), self.fonts.bold)
         self.curve_editor.set_histogram(self.canvas.preview)
+        self._refresh_summary()
 
     def _poll(self) -> None:
         try:
