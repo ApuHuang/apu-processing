@@ -450,3 +450,72 @@ def test_undebayered_frames_are_refused(view, tk_root, tmp_path, monkeypatch):
     view.open_image(path)
     _wait(tk_root, lambda: errors, 30)
     assert "解拜耳" in errors[0][1] and view.source is None
+
+
+def test_changes_preview_first_and_apply_on_request(view, tk_root, tmp_path, monkeypatch):
+    """大圖改設定：只更新快速預覽與 1:1 小預覽，按「套用到整張」才跑完整的；沒套用就儲存會先套用。"""
+    monkeypatch.setattr(gui, "QUICK_LIMIT", 500)
+    full = lambda: view.result is not None and view.current_is_full and view.job is None  # noqa: E731
+    settled = lambda: view.preview_job is None and view.region_job is None and view._debounce is None \
+        and view._region_debounce is None  # noqa: E731
+    view.open_image(_fits(tmp_path))
+    _wait(tk_root, full)
+    first = view.result
+    lp = view.loupe
+    assert view.apply_btn.instate(["disabled"]) and lp.picture().image is first.display
+    # 點影像：小預覽跟過去，框也跟著
+    c = view.canvas
+    x, y = c.to_screen(W * 0.4, H * 0.6)
+    c._press(_event(round(x), round(y)))
+    c._release(_event(round(x), round(y)))
+    x0, y0, x1, y1 = lp.view_box()
+    assert abs((x0 + x1) / 2 - W * 0.4) < 3 and abs((y0 + y1) / 2 - H * 0.6) < 3 and c.marker == (x0, y0, x1, y1)
+
+    view.v["stretch"].set(80)
+    _wait(tk_root, lambda: view._debounce is None and settled() and view.has_changes())
+    assert view.result is first and not view.current_is_full and view.apply_btn.instate(["!disabled"])
+    region = lp.picture()
+    assert region is lp.region and region.image.shape[-1] < W
+    lp._press(_event(50, 50))                                  # 按住看套用前
+    assert lp.picture().image is first.display
+    lp._release(_event(50, 50))
+    assert lp.picture() is region
+    lp._press(_event(50, 50))                                  # 拖遠一點：停手後算新的位置
+    lp._motion(_event(250, 50))
+    lp._release(_event(250, 50))
+    _wait(tk_root, lambda: lp.region is not region and settled())
+    assert lp.region.covers(lp.view_box())
+
+    view.v["stretch"].set(50)                                  # 改回來：直接回到整張結果
+    _wait(tk_root, lambda: view._debounce is None and view.current is first)
+    assert not view.has_changes() and view.apply_btn.instate(["disabled"])
+
+    view.v["stretch"].set(80)
+    _wait(tk_root, lambda: settled() and lp.region is not None)
+    expected, box = lp.region.image, lp.view_box()
+    ox, oy = lp.region.origin
+    view.apply_changes()
+    _wait(tk_root, lambda: full() and view.result is not first)
+    assert view.result.computed == ("stretch",) and view.previous_display is first.display
+    a = view.result.display[:, box[1]:box[3], box[0]:box[2]]
+    b = expected[:, box[1] - oy:box[3] - oy, box[0] - ox:box[2] - ox]
+    assert np.abs(a - b).mean() < 0.004
+
+    second = view.result
+    view.v["stretch"].set(30)
+    _wait(tk_root, lambda: settled() and view.has_changes())
+    out = tmp_path / "late.png"
+    view.save(out)
+    _wait(tk_root, out.exists)
+    assert view.result is not second and not view.has_changes()
+
+
+def test_recommended_applies_right_away(view, tk_root, tmp_path, monkeypatch):
+    monkeypatch.setattr(gui, "QUICK_LIMIT", 500)
+    view.v["stretch"].set(80)
+    view.open_image(_fits(tmp_path))
+    _wait(tk_root, lambda: view.result is not None and view.job is None)
+    first = view.result
+    view.apply_recommended()
+    _wait(tk_root, lambda: view.result is not first and view.job is None)
+    assert view.applied == gui.pipeline.ProcessingSettings() and not view.has_changes()

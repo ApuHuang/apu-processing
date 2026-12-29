@@ -14,6 +14,7 @@ D(x)：亮度與兩個色差分開做 starlet（B3 樣條 à trous）分解；�
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
@@ -162,6 +163,15 @@ def scale_noise(coeffs: list[np.ndarray], level: np.ndarray, a0: float, sky: flo
     return out
 
 
+@dataclass(frozen=True)
+class PlaneNoise:
+    """一個平面（亮度或色差）整張量到的噪聲模型。只處理一小塊時傳進來，門檻才跟整張一樣。"""
+    a0: float
+    b0: float
+    sky: float
+    base: tuple[float, ...] | None      # 各尺度的天空噪聲（shared_shape 時）
+
+
 def _shrink(w: np.ndarray, thr: np.ndarray | float) -> np.ndarray:
     w2 = w * w
     return w * np.maximum(0.0, 1.0 - (thr * thr) / np.maximum(w2, 1e-30))
@@ -180,9 +190,11 @@ def clean(image: np.ndarray, settings: DenoiseSettings = DenoiseSettings(),
     return out[0] if image.ndim == 2 else _from_opponent(out)
 
 
-def _clean_planes(image: np.ndarray, settings: DenoiseSettings,
-                  cancel: CancelCheck) -> tuple[np.ndarray, np.ndarray]:
-    """回傳 (輸入, 降噪後)，都是亮度＋兩個色差（單色只有一個平面）。"""
+def _clean_planes(image: np.ndarray, settings: DenoiseSettings, cancel: CancelCheck,
+                  models: Sequence[PlaneNoise] | None = None,
+                  measured: dict[int, PlaneNoise] | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """回傳 (輸入, 降噪後)，都是亮度＋兩個色差（單色只有一個平面）。
+    models：整張量好的噪聲模型（沒給就在這張量）；measured：量到的模型放進這裡。"""
     mono = image.ndim == 2
     planes = image[None] if mono else _opponent(image)
     L = planes[0]
@@ -192,9 +204,16 @@ def _clean_planes(image: np.ndarray, settings: DenoiseSettings,
         ks = settings.k_luminance if p == 0 else settings.k_chroma
         coeffs, residual = starlet(planes[p], len(ks))
         acc = residual
-        a0, b0, sky = noise_model(coeffs[0], level)
+        if models is not None:
+            m = models[p]
+        else:
+            a0, b0, sky = noise_model(coeffs[0], level)
+            m = PlaneNoise(a0, b0, sky, tuple(scale_noise(coeffs, level, a0, sky, settings.scale_noise))
+                           if settings.shared_shape else None)
+        if measured is not None:
+            measured[p] = m
+        a0, b0, sky, base = m.a0, m.b0, m.sky, m.base
         shape = np.sqrt(1 + (b0 / a0) * np.maximum(level - sky, 0)).astype(np.float32)
-        base = scale_noise(coeffs, level, a0, sky, settings.scale_noise) if settings.shared_shape else None
         for j, w in enumerate(coeffs):
             # 1、2 px 直接量（疊圖的噪聲有空間相關，不能用白噪聲的比例從 1 px 換算）
             if settings.shared_shape:
@@ -213,14 +232,26 @@ def _clean_planes(image: np.ndarray, settings: DenoiseSettings,
     return planes, out
 
 
+def mix_amounts(settings: DenoiseSettings, planes: int) -> list[float]:
+    """每個平面混回的比例：亮度 amount，色差 amount × chroma_boost（最多 1）。"""
+    a = max(0.0, settings.amount)
+    return [a] + [min(1.0, a * settings.chroma_boost)] * (planes - 1)
+
+
 def reduce(image: np.ndarray, settings: DenoiseSettings = DenoiseSettings(),
-           cancel: CancelCheck = never_cancel) -> np.ndarray:
-    """輸出 = 原圖 + 強度 × (D − 原圖)；亮度用 amount，色差用 amount × chroma_boost（最多 1）。"""
+           cancel: CancelCheck = never_cancel, models: Sequence[PlaneNoise] | None = None,
+           record: Callable[[np.ndarray, np.ndarray, tuple[PlaneNoise, ...]], None] | None = None) -> np.ndarray:
+    """輸出 = 原圖 + 強度 × (D − 原圖)；亮度用 amount，色差用 amount × chroma_boost（最多 1）。
+    models：整張量好的噪聲模型（只處理一小塊時用）。record(降噪前, D, 模型)：混合前呼叫一次，讓呼叫端留抽樣。"""
+    if settings.amount <= 0 and record is None:
+        return image
+    measured: dict[int, PlaneNoise] = {}
+    before, after = _clean_planes(image, settings, cancel, models, measured)
+    if record is not None:
+        record(before, after, tuple(measured[p] for p in range(before.shape[0])))
     if settings.amount <= 0:
         return image
-    before, after = _clean_planes(image, settings, cancel)
-    amounts = [settings.amount] + [min(1.0, settings.amount * settings.chroma_boost)] * (before.shape[0] - 1)
-    for p, a in enumerate(amounts):
+    for p, a in enumerate(mix_amounts(settings, before.shape[0])):
         after[p] = before[p] + np.float32(a) * (after[p] - before[p])
     out = after[0] if image.ndim == 2 else _from_opponent(after)
     return out.astype(np.float32)

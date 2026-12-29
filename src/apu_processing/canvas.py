@@ -28,6 +28,7 @@ PREVIEW_LONG_SIDE = 2560
 MIN_ZOOM, MAX_ZOOM = 0.02, 8.0
 REFINE_MS = 150              # 轉滾輪停手多久後補畫精細的一幀
 PREPARE_MS = 200             # 畫面不動多久後，在背景準備轉滾輪用的預覽
+CLICK_SLOP = 4               # 放開時移動不到幾個像素算點一下
 SPLIT_GRAB = 6               # 離分割線幾個像素內算抓到線
 
 _WORKERS = max(2, min(6, os.cpu_count() or 2))
@@ -149,6 +150,9 @@ class ImageCanvas(tk.Canvas):
         self.on_crop_change: Callable[[], None] | None = None
         self._crop_start: tuple[float, float] | None = None
         self._crop_item = self.create_rectangle(0, 0, 0, 0, outline="#ffcc44", width=2, dash=(6, 4), state="hidden")
+        self.marker: tuple[float, float, float, float] | None = None    # 小預覽正在看的範圍（影像座標）
+        self._marker_item = self.create_rectangle(0, 0, 0, 0, outline=Darkroom.label, width=1, state="hidden")
+        self.on_click: Callable[[float, float], None] | None = None     # 點一下（沒有拖曳）影像上的位置
         self._split_item = self.create_line(0, 0, 0, 0, fill=Darkroom.label, width=2, state="hidden")
         self._labels: list[tuple[int, int]] = []   # 對照兩邊的名稱：（底色框, 文字）
         for _ in range(2):
@@ -297,6 +301,7 @@ class ImageCanvas(tk.Canvas):
         self.crop_box = None
         self.configure(cursor="crosshair" if on else "")
         self._draw_crop()
+        self._draw_marker()
 
     def set_crop_box(self, box: tuple[float, float, float, float] | None) -> None:
         """裁切模式下直接畫一個框（影像座標），例如依覆蓋率建議的範圍。"""
@@ -335,6 +340,17 @@ class ImageCanvas(tk.Canvas):
         self._mouse = None
         if self.on_hover:
             self.on_hover()
+
+    def set_marker(self, box: tuple[float, float, float, float] | None) -> None:
+        self.marker = box
+        self._draw_marker()
+
+    def _draw_marker(self) -> None:
+        if self.marker is None or self.full is None or self.crop_mode:
+            self.itemconfigure(self._marker_item, state="hidden")
+            return
+        self.coords(self._marker_item, *self.to_screen(*self.marker[:2]), *self.to_screen(*self.marker[2:]))
+        self.itemconfigure(self._marker_item, state="normal")
 
     def _draw_crop(self) -> None:
         if not self.crop_mode or self.crop_box is None:
@@ -376,6 +392,8 @@ class ImageCanvas(tk.Canvas):
         if self._drag is None or self.full is None:
             return
         x0, y0, cx0, cy0 = self._drag
+        if self.zoom is None and max(abs(event.x - x0), abs(event.y - y0)) < CLICK_SLOP:
+            return                      # 點的時候手抖一下，不要離開「符合視窗」
         z = self.current_zoom()
         if self.zoom is None:
             self.zoom = z
@@ -384,7 +402,13 @@ class ImageCanvas(tk.Canvas):
         self._clamp_center()
         self.request()
 
-    def _release(self, _event: tk.Event) -> None:
+    def _release(self, event: tk.Event) -> None:
+        if self._drag is not None and self.full is not None and self.on_click is not None \
+                and max(abs(event.x - self._drag[0]), abs(event.y - self._drag[1])) < CLICK_SLOP:
+            x, y = self.to_image(event.x, event.y)
+            w, h = self.image_size()
+            if 0 <= x < w and 0 <= y < h:
+                self.on_click(x, y)
         self._drag = None
         self._crop_start = None
         self._split_drag = False
@@ -462,4 +486,5 @@ class ImageCanvas(tk.Canvas):
             self._photo = ImageTk.PhotoImage(frame, master=self)
             self.itemconfigure(self._item, image=self._photo)
         self._draw_crop()
+        self._draw_marker()
         self.last_frame_ms = (time.perf_counter() - t0) * 1000

@@ -151,11 +151,22 @@ def measure_balance(image: np.ndarray, by_filter: bool = False) -> ColorBalance:
     return ColorBalance(tuple(float(x) for x in g), n, (r, b))
 
 
-def apply(image: np.ndarray, balance: ColorBalance, noise: StretchNoise | None = None) -> np.ndarray:
+def saturation_level(image: np.ndarray) -> float:
+    """整張的上限；接近上限的像素太多（不是只有星核）或沒有時回傳 0＝不把飽和處改回中性。"""
+    top = float(image.max())
+    if top <= 0:
+        return 0.0
+    near = image.max(axis=0) >= 0.97 * top
+    return top if near.mean() < 0.01 and near.any() else 0.0
+
+
+def apply(image: np.ndarray, balance: ColorBalance, noise: StretchNoise | None = None,
+          top: float | None = None) -> np.ndarray:
     """(x − 天空)·倍率 + 天空。
 
     原始檔裡已經飽和的星核（三色都頂到上限）乘上不同倍率會變色（例如紅 ×0.67、藍 ×1.56 → 青色星核），
     所以飽和的地方改回中性：三色都用倍率後的最大值，邊緣平滑過渡。
+    只處理一小塊時，noise 與 top（saturation_level）傳整張量到的。
     """
     if image.ndim == 2:
         return image
@@ -163,9 +174,9 @@ def apply(image: np.ndarray, balance: ColorBalance, noise: StretchNoise | None =
     sky = np.asarray(noise.sky, np.float32)[:, None, None]
     gains = np.asarray(balance.gains, np.float32)[:, None, None]
     out = ((image - sky) * gains + sky).astype(np.float32)
-    top = float(image.max())
-    near = image.max(axis=0) >= 0.97 * top
-    if top > 0 and near.mean() < 0.01 and near.any():
+    top = saturation_level(image) if top is None else top
+    near = image.max(axis=0) >= 0.97 * top if top > 0 else None
+    if near is not None and near.any():
         soft = ndimage.gaussian_filter(ndimage.binary_dilation(near, iterations=2).astype(np.float32), 1.5)
         neutral = out.max(axis=0, keepdims=True)
         out = out + soft[None] * (neutral - out)

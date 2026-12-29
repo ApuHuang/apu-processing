@@ -5,8 +5,9 @@
 對外：open_image(path)、open_images(paths)（好幾張單色 master 合成）、ask_open()、ask_save()、is_busy()、close()、
 rebuild()（換語言後重建）。
 
-處理流程：開檔 → 背景執行緒跑建議設定（大圖先用縮圖出快速預覽，再換完整結果）→ 改任何設定停手 0.3 秒自動更新，
-只算最新一次（舊的取消）；成品微調只重畫畫面，不重跑管線。
+處理流程：開檔 → 背景執行緒跑建議設定（大圖先用縮圖出快速預覽，再換完整結果）。之後改處理設定，停手 0.3 秒更新
+整張的快速預覽與 1:1 小預覽（只處理那一小塊），按「套用到整張」才跑完整尺寸；小圖處理很快，直接跑完整的。
+成品微調只重畫畫面，不重跑管線。
 啟動：python -m apu_processing.gui [影像檔]
 """
 
@@ -35,6 +36,7 @@ from .darkroom import (IS_MAC, Darkroom, Fonts, MetricRow, PanelGroup, Parameter
                        Segmented, Tooltip, dark_title_bar, enable_dpi_awareness, setup_style)
 from .detail import _block_mean
 from .i18n import APP_NAME, LANGUAGES, Msg, get_language, set_language, tr
+from .loupe import Loupe, Picture
 from .progress import Cancelled
 from .settings import load_settings, save_settings
 
@@ -42,6 +44,9 @@ ASSETS = Path(__file__).parent / "assets"
 ICON = ASSETS / "app.ico"
 OPEN_SHORTCUT = "⌘O" if IS_MAC else "Ctrl+O"
 DEBOUNCE_MS = 300
+QUICK_DENOISE = 0.5          # 縮圖快速預覽的降噪強度上限
+REGION_DEBOUNCE_MS = 150     # 小預覽換位置，停手多久才算
+REGION_SLACK = 48            # 小預覽四周多算幾 px
 QUICK_LIMIT = 1600           # 長邊超過這個就先出快速預覽
 
 
@@ -99,6 +104,13 @@ def _ellipsize(text: str, font: tk.font.Font, width: int) -> str:
     return text[:lo].rstrip() + "…"
 
 
+def _for_quick(settings: pipeline.ProcessingSettings) -> pipeline.ProcessingSettings:
+    """拿縮圖從頭處理時的設定：縮圖的噪聲已經小了，再照高強度降噪會讓拉伸過頭，跟完整結果差很多。"""
+    if settings.denoise.amount <= QUICK_DENOISE:
+        return settings
+    return replace(settings, denoise=replace(settings.denoise, amount=QUICK_DENOISE))
+
+
 class _Job:
     """背景工作：一次處理請求。cancel 設起來就停；generation 較舊的結果丟掉。"""
 
@@ -126,7 +138,17 @@ class ProcessingView(tk.Frame):
         self.current: pipeline.Result | None = None
         self.current_is_full = False
         self.previous_display: np.ndarray | None = None
-        self.processor = pipeline.Processor()
+        # 套用過的整張結果與它的設定；current 是畫面上的（可能是快速預覽）
+        self.result: pipeline.Result | None = None
+        self.applied: pipeline.ProcessingSettings | None = None
+        self.preview_job: _Job | None = None           # 有未套用的變更時：整張快速預覽
+        self.region_job: _Job | None = None            # 小預覽
+        self.overview: pipeline.Result | None = None   # 用留下的抽樣畫的整張預覽（跟完整結果的亮度一致）
+        self.region_for: tuple | None = None           # 小預覽算好的是哪個設定
+        self._region_debounce: str | None = None
+        self._save_after: Path | None = None           # 套用完要存的檔案
+        self._busy_lock = threading.Lock()             # processor 一次只給一個執行緒用
+        self.processor = pipeline.Processor(track=True)
         self.quick = pipeline.Processor()
         self.quick_factor = 1
         self.generation = 0
@@ -321,6 +343,7 @@ class ProcessingView(tk.Frame):
         self.canvas = ImageCanvas(area, on_zoom=lambda _z: self._refresh_summary())
         self.canvas.on_crop_change = self._refresh_all
         self.canvas.on_hover = self._refresh_summary
+        self.canvas.on_click = lambda x, y: self.loupe.look_at(x, y)
         self.canvas.pack(fill="both", expand=True)
         self.empty = tk.Frame(area, bg=Darkroom.canvas)
         tk.Label(self.empty, text=APP_NAME, font=self.fonts.hero, fg=Darkroom.label, bg=Darkroom.canvas).pack()
@@ -414,6 +437,16 @@ class ProcessingView(tk.Frame):
         outer = tk.Frame(body, bg=D.panel, width=self.px(D.panel_width))
         outer.pack(side="right", fill="y")
         outer.pack_propagate(False)
+        # 小預覽固定在最上面，不跟著下面的參數捲動
+        group = PanelGroup(outer, self, "loupe", tr("gui.group.loupe"), tr("gui.group.loupe.info"))
+        group.body.configure(padx=0, pady=0)
+        self.loupe = Loupe(group.body, self, self.px(230), self._loupe_moved)
+        self.loupe.pack(fill="x")
+        self.apply_btn = ttk.Button(outer, text=tr("gui.btn.apply_all"), style="Prominent.TButton",
+                                    command=self.apply_changes)
+        self.apply_btn.pack(fill="x", padx=self.px(14), pady=self.px(8))
+        Tooltip(self.apply_btn, tr("gui.btn.apply_all.help"), self)
+        tk.Frame(outer, bg=D.separator, height=1).pack(fill="x")
         canvas = tk.Canvas(outer, bg=D.panel, highlightthickness=0, bd=0)
         scrollbar = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview, style="Dark.Vertical.TScrollbar")
         canvas.configure(yscrollcommand=scrollbar.set)
@@ -578,6 +611,7 @@ class ProcessingView(tk.Frame):
             self.lang_var.set(get_language())
         self.close_popover()
         view = (self.canvas.zoom, self.canvas.cx, self.canvas.cy)
+        looking = (self.loupe.size, self.loupe.center)
         self.canvas.set_crop_mode(False)
         for child in self.winfo_children():
             child.destroy()
@@ -586,9 +620,12 @@ class ProcessingView(tk.Frame):
         # 不然背景處理中觸發的回收會在背景執行緒釋放 Tk 變數（tkinter 會報錯）
         gc.collect()
         self.canvas.zoom, self.canvas.cx, self.canvas.cy = view
+        self.loupe.size, self.loupe.center = looking
+        self.region_for = None                          # 小預覽的內容跟著舊元件拆掉了
         self._show_view()
         self.update_idletasks()
         self._relayout_panel()
+        self._loupe_moved()
 
     # ------------------------------------------------------------------ 狀態
 
@@ -634,7 +671,7 @@ class ProcessingView(tk.Frame):
     def _refresh_all(self) -> None:
         has = self.source is not None
         busy = self.job is not None
-        self.save_btn.state(["!disabled"] if has and self.current_is_full and not busy else ["disabled"])
+        self.save_btn.state(["!disabled"] if self.result is not None and not busy else ["disabled"])
         for b in self.geometry_buttons + [self.crop_btn]:
             b.state(["!disabled"] if has else ["disabled"])
         cropping = has and self.canvas.crop_mode
@@ -644,6 +681,7 @@ class ProcessingView(tk.Frame):
         self.suggest_crop_btn.state(["!disabled"] if has and self._suggested_display_box() is not None
                                     else ["disabled"])
         self.auto_btn.state(["!disabled"] if has else ["disabled"])
+        self.apply_btn.state(["!disabled"] if self.has_changes() and not busy else ["disabled"])
         if has:
             self.empty.place_forget()
         else:
@@ -874,6 +912,9 @@ class ProcessingView(tk.Frame):
         self.source = image
         self.original_display = geometry.apply(self.loaded_display, self.geometry)
         self.current, self.current_is_full, self.previous_display = None, False, None
+        self.result, self.applied, self.region_for, self._save_after = None, None, None, None
+        self.loupe.region = None
+        self.loupe.set_size((image.shape[-1], image.shape[-2]))
         # 去光只在覆蓋足夠的地方取樣（覆蓋率跟著裁切、旋轉、翻轉）
         mask = None
         if self.coverage is not None:
@@ -883,7 +924,7 @@ class ProcessingView(tk.Frame):
         self.processor.set_source(image, mask)
         self.quick_factor = pipeline.preview_factor(image.shape, QUICK_LIMIT)
         if self.quick_factor > 1:
-            f = self.quick_factor
+            f = self.processor.overview_factor = self.quick_factor
             small = np.stack([_block_mean(p, f) for p in (image[None] if image.ndim == 2 else image)])
             small_mask = _block_mean(mask.astype(np.float32), f) > 0.999 if mask is not None else None
             self.quick = pipeline.Processor(pixel_scale=f)
@@ -892,6 +933,7 @@ class ProcessingView(tk.Frame):
         self.canvas.set_image(self.original_display, keep_view=keep_view)
         if self.view_var.get() != "compare":
             self.view_var.set("current")
+        self._loupe_moved()
         self._refresh_all()
         self._start_processing(quick_first=True)
 
@@ -960,7 +1002,10 @@ class ProcessingView(tk.Frame):
     # ------------------------------------------------------------------ 處理
 
     def apply_recommended(self) -> None:
+        """一鍵回到建議值：直接處理整張，不用再按套用。"""
         self._load_vars(pipeline.ProcessingSettings.recommended(), display.DisplayAdjustments())
+        if self.has_changes():
+            self.apply_changes()
 
     def reset_finishing(self) -> None:
         self._load_vars(self._settings_from_vars(), display.DisplayAdjustments())
@@ -978,7 +1023,7 @@ class ProcessingView(tk.Frame):
             return
         if self._debounce is not None:
             self.after_cancel(self._debounce)
-        self._debounce = self.after(DEBOUNCE_MS, lambda: self._start_processing(quick_first=True))
+        self._debounce = self.after(DEBOUNCE_MS, self._settings_settled)
 
     def _display_changed(self) -> None:
         if self._suspend:
@@ -986,18 +1031,190 @@ class ProcessingView(tk.Frame):
         self.adjust = self._adjust_from_vars()
         save_settings(display=self.adjust.to_dict())
         if hasattr(self, "canvas"):
+            self._adjust_loupe()
             self.canvas.set_adjustments(self.adjust if self.view_var.get() != "original" else
                                         display.DisplayAdjustments())
 
     def _curves_changed(self, curves: display.ToneCurves) -> None:
         self.adjust = replace(self._adjust_from_vars(), curves=curves)
         save_settings(display=self.adjust.to_dict())
+        self._adjust_loupe()
         self.canvas.set_adjustments(self.adjust if self.view_var.get() != "original" else display.DisplayAdjustments())
 
     def _cancel_job(self) -> None:
-        if self.job is not None:
-            self.job.cancelled.set()
-            self.job = None
+        """停掉所有背景處理（完整、快速預覽、小預覽）。"""
+        for name in ("job", "preview_job", "region_job"):
+            job = getattr(self, name)
+            if job is not None:
+                job.cancelled.set()
+                setattr(self, name, None)
+
+    # ------------------------------------------------------------------ 未套用的變更
+
+    def _effective_settings(self) -> pipeline.ProcessingSettings:
+        """真正拿去處理的設定（合成模式的校色、哈伯色調是另外的變數）。"""
+        if self.composer is None:
+            return self.settings
+        return replace(self.settings, color_enabled=bool(self.compose_color_var.get()),
+                       palette=float(self.compose_palette_var.get()) / 100)
+
+    def has_changes(self) -> bool:
+        """設定跟套用到整張的不一樣。"""
+        return self.result is not None and self._effective_settings() != self.applied
+
+    def _settings_settled(self) -> None:
+        """改設定停手後：還沒有整張結果（剛開檔）或小圖就直接處理整張，不然只更新預覽。"""
+        self._debounce = None
+        if self.source is None:
+            return
+        if self._save_after is not None and self.job is not None:
+            return                            # 正在套用、等著存檔：讓它做完，完成後再更新預覽
+        if self.result is None or self.quick_factor == 1:
+            if self.result is None or self.has_changes():
+                self._start_processing(quick_first=True)
+            return
+        self._cancel_job()
+        if not self.has_changes():            # 改回套用過的設定：直接換回整張結果
+            self.current, self.current_is_full = self.result, True
+            self.set_status("stage.done")
+            self._show_view()
+            self._refresh_all()
+            return
+        self._start_preview()
+
+    def _start_preview(self) -> None:
+        """未套用的變更：整張的快速預覽（縮圖）與小預覽，各自一個背景執行緒。"""
+        self.generation += 1
+        job = self.preview_job = _Job(self.generation)
+        settings, events, quick, processor = self._effective_settings(), self.events, self.quick, self.processor
+        self.set_status("gui.status.pending")
+
+        def work() -> None:
+            try:
+                # 用整張處理時留下的縮小影像；剛改去光、校色開關時還沒有，先拿縮圖從頭處理
+                r = processor.overview(settings)
+                exact = r is not None
+                if r is None:
+                    r = quick.run(_for_quick(settings), cancel=job.cancelled.is_set)
+                events.put(("preview", job, r, exact))
+            except Cancelled:
+                pass
+            except Exception as e:  # noqa: BLE001
+                if not job.cancelled.is_set():
+                    events.put(("error", tr("gui.error.process"), e))
+
+        threading.Thread(target=work, daemon=True).start()
+        self._start_region()
+        self._update_loupe()
+        self._refresh_all()
+
+    def _start_overview(self, settings: pipeline.ProcessingSettings) -> None:
+        r = self.processor.overview(settings)
+        if r is not None:
+            self.current = self.overview = r
+            self._show_view()
+            self._refresh_all()
+
+    def _previewed(self, job: _Job, result: pipeline.Result, exact: bool) -> None:
+        if job is not self.preview_job:
+            return
+        self.preview_job = None
+        self.current, self.current_is_full = result, False
+        self.overview = result if exact else None
+        if not exact and self.region_job is None and self.region_for == self._effective_settings():
+            self._start_overview(self.region_for)      # 小預覽比較早算好：現在就能換成準的
+            return
+        self._show_view()
+        self._refresh_all()
+
+    def apply_changes(self) -> None:
+        if self.source is None or self.job is not None:
+            return
+        if self._debounce is not None:
+            self.after_cancel(self._debounce)
+        self._start_processing(quick_first=False)
+
+    # ------------------------------------------------------------------ 小預覽
+
+    def loupe_waiting(self) -> bool:
+        """小預覽還在算（或排隊等著算）目前這個設定。"""
+        return self.region_job is not None or (self.has_changes() and self.job is None and self._region_stale())
+
+    def _region_stale(self) -> bool:
+        pic = self.loupe.region
+        return pic is None or self.region_for != self._effective_settings() or not pic.covers(self.loupe.view_box())
+
+    def _loupe_moved(self) -> None:
+        """換位置：框跟著移；有未套用的變更、而且新位置還沒算過，停手後才算。"""
+        self.canvas.set_marker(self.loupe.view_box() if self.source is not None else None)
+        if self._region_debounce is not None:
+            self.after_cancel(self._region_debounce)
+            self._region_debounce = None
+        if self.has_changes() and self.job is None and self._region_stale():
+            self._region_debounce = self.after(REGION_DEBOUNCE_MS, self._start_region)
+
+    def _start_region(self) -> None:
+        self._region_debounce = None
+        if not self.has_changes() or self.job is not None or not self.loupe.winfo_ismapped():
+            return
+        if self.region_job is not None:
+            self.region_job.cancelled.set()
+        job = self.region_job = _Job(self.generation)
+        settings, events, processor, lock = self._effective_settings(), self.events, self.processor, self._busy_lock
+        x0, y0, x1, y1 = self.loupe.view_box()
+        w, h = self.loupe.size
+        k = REGION_SLACK                      # 多算一點，小幅平移不用重算
+        box = (max(0, x0 - k), max(0, y0 - k), min(w, x1 + k), min(h, y1 + k))
+
+        def work() -> None:
+            try:
+                with lock:
+                    if job.cancelled.is_set():
+                        return
+                    r = processor.run_region(settings, box, job.cancelled.is_set)
+                events.put(("region", job, settings, box, r.display))
+            except Cancelled:
+                pass
+            except Exception as e:  # noqa: BLE001
+                if not job.cancelled.is_set():
+                    events.put(("error", tr("gui.error.process"), e))
+
+        threading.Thread(target=work, daemon=True).start()
+        self.loupe.request()
+
+    def _region_done(self, job: _Job, settings: pipeline.ProcessingSettings, box: tuple[int, int, int, int],
+                     shown: np.ndarray) -> None:
+        if job is not self.region_job:
+            return
+        self.region_job, self.region_for = None, settings
+        self.loupe.region = Picture(shown, box[:2])
+        self.loupe.request()
+        if self.preview_job is None and not self.current_is_full and self.current is not self.overview:
+            self._start_overview(settings)    # 去光、校色的開關重新量好了：整張預覽換成準的
+
+    def _update_loupe(self) -> None:
+        """小預覽該畫什麼：整張結果是最新的就直接裁；有未套用的變更時用只算一塊的結果。"""
+        lp = self.loupe
+        neutral = display.DisplayAdjustments()
+        original = Picture(self.original_display, adjust=neutral) if self.original_display is not None else None
+        changed = self.has_changes()
+        if not changed:
+            lp.region, self.region_for = None, None
+        if self.result is not None:
+            lp.base = Picture(self.result.display)
+            lp.before, lp.before_label = (lp.base, tr("gui.loupe.applied")) if changed else \
+                (original, tr("gui.loupe.original"))
+        elif self.current is not None:
+            lp.base, lp.before = Picture(self.current.display, pixel_scale=float(self.quick_factor)), original
+            lp.before_label = tr("gui.loupe.original")
+        else:
+            lp.base, lp.before = original, None
+        lp.adjust = self.adjust
+        lp.request()
+
+    def _adjust_loupe(self) -> None:
+        self.loupe.adjust = self.adjust
+        self.loupe.request()
 
     def _start_processing(self, quick_first: bool) -> None:
         self._debounce = None
@@ -1007,15 +1224,12 @@ class ProcessingView(tk.Frame):
         self.generation += 1
         job = _Job(self.generation)
         self.job = job
-        settings = self.settings
-        if self.composer is not None:
-            settings = replace(settings, color_enabled=bool(self.compose_color_var.get()),
-                               palette=float(self.compose_palette_var.get()) / 100)
+        settings = self._effective_settings()
         use_quick = quick_first and self.quick_factor > 1
         self.set_status("gui.status.processing")
         self._refresh_all()
 
-        events, quick, processor = self.events, self.quick, self.processor  # 同上
+        events, quick, processor, lock = self.events, self.quick, self.processor, self._busy_lock  # 同上
 
         def progress(fraction: float, message: object) -> None:
             events.put(("progress", job.generation, fraction, str(message)))
@@ -1024,10 +1238,11 @@ class ProcessingView(tk.Frame):
             try:
                 t0 = time.perf_counter()
                 if use_quick:
-                    r = quick.run(settings, cancel=job.cancelled.is_set)
-                    events.put(("result", job.generation, r, False, time.perf_counter() - t0))
-                r = processor.run(settings, progress, job.cancelled.is_set)
-                events.put(("result", job.generation, r, True, time.perf_counter() - t0))
+                    r = quick.run(_for_quick(settings), cancel=job.cancelled.is_set)
+                    events.put(("result", job.generation, r, False, time.perf_counter() - t0, settings))
+                with lock:                    # 等前一個（已取消的）離開 processor；它算好的部分可以重用
+                    r = processor.run(settings, progress, job.cancelled.is_set)
+                events.put(("result", job.generation, r, True, time.perf_counter() - t0, settings))
             except Cancelled:
                 pass
             except Exception as e:  # noqa: BLE001
@@ -1035,12 +1250,14 @@ class ProcessingView(tk.Frame):
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _result(self, generation: int, result: pipeline.Result, full: bool, elapsed: float) -> None:
+    def _result(self, generation: int, result: pipeline.Result, full: bool, elapsed: float,
+                settings: pipeline.ProcessingSettings) -> None:
         if generation != self.generation:
             return
         if full:
-            if self.current is not None and self.current_is_full:
-                self.previous_display = self.current.display
+            if self.result is not None:
+                self.previous_display = self.result.display
+            self.result, self.applied = result, settings
             self.job = None
             hint = self._suggested_display_box() is not None and not self.canvas.crop_mode
             self.set_status("gui.status.done_coverage" if hint else "gui.status.done", s=f"{elapsed:.1f}")
@@ -1050,6 +1267,11 @@ class ProcessingView(tk.Frame):
         self.current, self.current_is_full = result, full
         self._show_view()
         self._refresh_all()
+        if full and self._save_after is not None:
+            path, self._save_after = self._save_after, None
+            self._write(path)
+            if self.has_changes():            # 套用、存檔的期間又改了設定
+                self._settings_settled()
 
     def _show_view(self) -> None:
         mode = self.view_var.get()
@@ -1070,6 +1292,7 @@ class ProcessingView(tk.Frame):
                                     (tr("gui.compare.before"), tr("gui.compare.after")), self.fonts.bold)
         self.curve_editor.set_histogram(self.canvas.preview)
         self._refresh_summary()
+        self._update_loupe()
 
     def _poll(self) -> None:
         try:
@@ -1088,6 +1311,10 @@ class ProcessingView(tk.Frame):
                         self.status.configure(text=ev[3])
                 elif kind == "result":
                     self._result(*ev[1:])
+                elif kind == "preview":
+                    self._previewed(*ev[1:])
+                elif kind == "region":
+                    self._region_done(*ev[1:])
                 elif kind == "saved":
                     self.set_status("gui.status.saved", name=ev[1])
                     self._refresh_all()
@@ -1096,7 +1323,8 @@ class ProcessingView(tk.Frame):
                     if update.enabled():
                         self._show_update(update.newer(ev[1]))
                 elif kind == "error":
-                    self.job = None
+                    self._cancel_job()
+                    self._save_after = None
                     self.set_status("gui.status.error")
                     self._refresh_all()
                     messagebox.showerror(APP_NAME, f"{ev[1]}\n\n{ev[2]}", parent=self.root)
@@ -1108,7 +1336,7 @@ class ProcessingView(tk.Frame):
     # ------------------------------------------------------------------ 儲存
 
     def ask_save(self) -> None:
-        if self.current is None or not self.current_is_full or self.path is None:
+        if self.result is None or self.job is not None or self.path is None:
             return
         stem = self.path.stem
         if self.composer is not None:
@@ -1123,7 +1351,16 @@ class ProcessingView(tk.Frame):
             self.save(Path(path))
 
     def save(self, path: Path) -> None:
-        result, adj, header = self.current, self.adjust, self.header
+        """存整張結果；有未套用的變更就先套用，處理完再存。"""
+        if self.has_changes() and self._save_after is None and self.job is None:
+            self._save_after = path
+            self.apply_changes()
+            self.set_status("gui.status.apply_then_save", name=path.name)
+            return
+        self._write(path)
+
+    def _write(self, path: Path) -> None:
+        result, adj, header = self.result, self.adjust, self.header
         self.set_status("gui.status.saving", name=path.name)
 
         events = self.events  # 同上
@@ -1218,6 +1455,9 @@ class ProcessingView(tk.Frame):
         """取消背景工作、停掉排程。呼叫端接著 destroy() 這個 View；整合版關掉分頁後請在主執行緒 gc.collect()，
         不然 View 的 Tk 變數可能在背景執行緒被 Python 的循環回收釋放（tkinter 會忽略，但不乾淨）。"""
         self._cancel_job()
+        for pending in (self._debounce, self._region_debounce):
+            if pending is not None:
+                self.after_cancel(pending)
         try:
             self.after_cancel(self._poll_job)
         except (tk.TclError, ValueError):

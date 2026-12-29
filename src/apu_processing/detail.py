@@ -316,8 +316,11 @@ PSF_CORE_LIMIT = 0.8
 def deconvolution_fwhm(L: np.ndarray, stars: Stars, shrink: float) -> float:
     """縮星反卷積用的高斯 PSF 半高寬。高斯星點 FWHM_後² = FWHM_前² − FWHM_psf²，要縮成 shrink 倍，
     PSF = √(1 − shrink²)·FWHM（二階矩，決定力道）；但不超過星點核心的 PSF_CORE_LIMIT 倍。"""
-    return min(math.sqrt(max(0.0, 1 - shrink * shrink)) * measure_fwhm(L, stars),
-               PSF_CORE_LIMIT * measure_core_fwhm(L, stars))
+    return _psf_fwhm(measure_fwhm(L, stars), measure_core_fwhm(L, stars), shrink)
+
+
+def _psf_fwhm(fwhm: float, core: float, shrink: float) -> float:
+    return min(math.sqrt(max(0.0, 1 - shrink * shrink)) * fwhm, PSF_CORE_LIMIT * core)
 
 
 def reduce_stars(image: np.ndarray, stars: Stars, settings: DetailSettings,
@@ -340,13 +343,29 @@ def reduce_stars(image: np.ndarray, stars: Stars, settings: DetailSettings,
     return (out[0] if image.ndim == 2 else out.astype(np.float32)), S
 
 
-def _shrink_ratio(L: np.ndarray, SL: np.ndarray, stars: Stars, settings: DetailSettings,
-                  iterations: int = 15) -> np.ndarray | None:
-    """星點層亮度 SL 反卷積後 ÷ 前的比例（星點層乘上它＝縮星）；不縮時回傳 None。L 是量星點大小用的整張亮度。"""
-    f = settings.shrink_factor()
-    if f >= 0.999 or len(stars.y) == 0:
-        return None
-    psf_sigma = deconvolution_fwhm(L, stars, f) / 2.3548
+ZONES = 3            # 分區量星點形狀：ZONES × ZONES 區
+ZONE_MIN_STARS = 60  # 一區少於這麼多顆典型星就用整張的形狀
+ZONE_OVERLAP = 48    # 相鄰區反卷積重疊、平滑接起來的寬度（px）
+
+
+@dataclass
+class StarModel:
+    """縮星需要的整張量測（跟縮星強度無關）：拖縮星滑桿、只處理一小塊時都可以重用。"""
+    shape: tuple[int, int]
+    fwhm: float                                     # 二階矩半高寬
+    core: float                                     # 核心半高寬
+    whole: np.ndarray                               # 整張的拉長：長短軸變異數差 × 長軸方向（2×2）
+    zones: list[tuple[tuple[int, int, int, int], np.ndarray]] | None    # 各區的拉長；None＝不分區
+    blend: np.ndarray                               # 每個像素要不要縮（大星、飽和星 0）
+
+
+def _stretch_cov(L: np.ndarray, stars: Stars, settings: DetailSettings) -> np.ndarray:
+    extra, axis = elongation(measure_shape(L, stars))
+    return min(1.0, settings.round_stars) * extra * np.outer(axis, axis)
+
+
+def measure_star_model(L: np.ndarray, stars: Stars, settings: DetailSettings) -> StarModel:
+    """L 是量星點大小用的整張亮度。"""
     # 大星、飽和星不縮：用權重在原本與反卷積結果之間混合（同一塊裡有大星就整塊保守）
     lab, _ = ndimage.label(stars.mask)
     weight_by_star = np.clip((settings.huge_star - stars.radius) / (settings.huge_star - settings.big_star), 0, 1)
@@ -358,64 +377,77 @@ def _shrink_ratio(L: np.ndarray, SL: np.ndarray, stars: Stars, settings: DetailS
     comp_weight[0] = 0
     blend = comp_weight[lab]
     del lab
-    eps = np.float32(max(1e-12, float(SL.max()) * 1e-7))
-    # 模糊＝圓形的部分（縮小）＋沿長軸多出來的部分（變圓）。拉長的程度分區量（傾斜、像差讓各處不同），每區用自己的
-    zones = _zone_covariances(L, stars, psf_sigma, settings) if settings.round_stars > 0 else None
-    if zones is None:
-        u = _richardson_lucy(SL, gaussian_kernels(_psf_cov(L, stars, psf_sigma, settings)), iterations, eps)
+    whole = np.zeros((2, 2))
+    zones = None
+    H, W = L.shape
+    # 拉長的程度分區量（傾斜、像差讓各處不同），每區用自己的；畫面太小就用整張一個
+    if settings.round_stars > 0:
+        whole = _stretch_cov(L, stars, settings)
+        if min(H, W) >= ZONES * 4 * ZONE_OVERLAP:
+            ys = np.linspace(0, H, ZONES + 1).astype(int)
+            xs = np.linspace(0, W, ZONES + 1).astype(int)
+            zones = []
+            for i in range(ZONES):
+                for j in range(ZONES):
+                    sel = (stars.y >= ys[i]) & (stars.y < ys[i + 1]) & (stars.x >= xs[j]) & (stars.x < xs[j + 1])
+                    cov = whole
+                    if int(sel.sum()) >= ZONE_MIN_STARS:
+                        sub = Stars(stars.y[sel], stars.x[sel], stars.radius[sel], stars.saturated[sel], stars.mask,
+                                    stars.weight, stars.noise)
+                        cov = _stretch_cov(L, sub, settings)
+                    zones.append(((ys[i], ys[i + 1], xs[j], xs[j + 1]), cov))
+    return StarModel((H, W), measure_fwhm(L, stars), measure_core_fwhm(L, stars), whole, zones, blend)
+
+
+def _shrink_ratio(L: np.ndarray, SL: np.ndarray, stars: Stars, settings: DetailSettings,
+                  iterations: int = 15, model: StarModel | None = None) -> np.ndarray | None:
+    """星點層亮度 SL 反卷積後 ÷ 前的比例（星點層乘上它＝縮星）；不縮時回傳 None。L 是量星點大小用的整張亮度。"""
+    if settings.shrink_factor() >= 0.999 or len(stars.y) == 0:
+        return None
+    model = model or measure_star_model(L, stars, settings)
+    return shrink_ratio_region(SL, model, settings, (0, 0), float(SL.max()), iterations)
+
+
+def shrink_ratio_region(SL: np.ndarray, model: StarModel, settings: DetailSettings, origin: tuple[int, int],
+                        peak: float, iterations: int = 15) -> np.ndarray | None:
+    """SL 是整張星點層亮度裡從 origin (y, x) 開始的一塊（整張就是 (0, 0)）；peak 是整張星點層的最大值。"""
+    f = settings.shrink_factor()
+    if f >= 0.999:
+        return None
+    psf_sigma = _psf_fwhm(model.fwhm, model.core, f) / 2.3548
+    eps = np.float32(max(1e-12, peak * 1e-7))
+    oy, ox = origin
+    h, w = SL.shape
+    round_part = np.eye(2) * psf_sigma ** 2
+    # 模糊＝圓形的部分（縮小）＋沿長軸多出來的部分（變圓）；各區都跟整張差不多就用整張一個
+    atol = 0.02 * psf_sigma ** 2 + 1e-6
+    if model.zones is None or all(np.allclose(round_part + c, round_part + model.whole, atol=atol)
+                                  for _z, c in model.zones):
+        u = _richardson_lucy(SL, gaussian_kernels(round_part + model.whole), iterations, eps)
     else:
         num = np.zeros_like(SL)
         den = np.zeros_like(SL)
-        H, W = SL.shape
-        for (y0, y1, x0, x1), cov in zones:
-            ty0, ty1, tx0, tx1 = max(0, y0 - ZONE_OVERLAP), min(H, y1 + ZONE_OVERLAP), max(0, x0 - ZONE_OVERLAP), min(W, x1 + ZONE_OVERLAP)
-            u_t = _richardson_lucy(SL[ty0:ty1, tx0:tx1], gaussian_kernels(cov), iterations, eps)
+        H, W = model.shape
+        for (y0, y1, x0, x1), cov in model.zones:
+            ty0, ty1 = max(0, y0 - ZONE_OVERLAP), min(H, y1 + ZONE_OVERLAP)
+            tx0, tx1 = max(0, x0 - ZONE_OVERLAP), min(W, x1 + ZONE_OVERLAP)
+            # 這一區落在這一塊裡的範圍（整張座標）
+            a0, a1, b0, b1 = max(ty0, oy), min(ty1, oy + h), max(tx0, ox), min(tx1, ox + w)
+            if a0 >= a1 or b0 >= b1:
+                continue
+            here = (slice(a0 - oy, a1 - oy), slice(b0 - ox, b1 - ox))
+            u_t = _richardson_lucy(SL[here], gaussian_kernels(round_part + cov), iterations, eps)
             # 權重：區內 1，往外到重疊帶盡頭線性降到 0（畫面邊緣不降）
-            wy = _ramp(ty0, ty1, y0, y1, H)
-            wx = _ramp(tx0, tx1, x0, x1, W)
-            wgt = np.outer(wy, wx).astype(np.float32)
-            num[ty0:ty1, tx0:tx1] += wgt * u_t
-            den[ty0:ty1, tx0:tx1] += wgt
+            wgt = np.outer(_ramp(ty0, ty1, y0, y1, H)[a0 - ty0:a1 - ty0],
+                           _ramp(tx0, tx1, x0, x1, W)[b0 - tx0:b1 - tx0]).astype(np.float32)
+            num[here] += wgt * u_t
+            den[here] += wgt
         u = num / np.maximum(den, 1e-6)
+    blend = model.blend[oy:oy + h, ox:ox + w]
     new_L = SL + blend * (u - SL)
     ratio = np.where(SL > eps, new_L / np.maximum(SL, eps), 1.0).astype(np.float32)
     np.minimum(ratio, 8.0, out=ratio)
     return ratio
-
-
-ZONES = 3            # 分區量星點形狀：ZONES × ZONES 區
-ZONE_MIN_STARS = 60  # 一區少於這麼多顆典型星就用整張的形狀
-ZONE_OVERLAP = 48    # 相鄰區反卷積重疊、平滑接起來的寬度（px）
-
-
-def _psf_cov(L: np.ndarray, stars: Stars, psf_sigma: float, settings: DetailSettings) -> np.ndarray:
-    extra, axis = elongation(measure_shape(L, stars)) if settings.round_stars > 0 else (0.0, None)
-    cov = np.eye(2) * psf_sigma ** 2
-    if extra > 0:
-        cov = cov + min(1.0, settings.round_stars) * extra * np.outer(axis, axis)
-    return cov
-
-
-def _zone_covariances(L: np.ndarray, stars: Stars, psf_sigma: float, settings: DetailSettings):
-    """[(區的範圍 (y0, y1, x0, x1), 該區的 PSF 共變異數)]；畫面太小、或各區都跟整張差不多時回傳 None（用整張一個）。"""
-    H, W = L.shape
-    if min(H, W) < ZONES * 4 * ZONE_OVERLAP:
-        return None
-    whole = _psf_cov(L, stars, psf_sigma, settings)
-    ys = np.linspace(0, H, ZONES + 1).astype(int)
-    xs = np.linspace(0, W, ZONES + 1).astype(int)
-    out, differs = [], False
-    for i in range(ZONES):
-        for j in range(ZONES):
-            sel = (stars.y >= ys[i]) & (stars.y < ys[i + 1]) & (stars.x >= xs[j]) & (stars.x < xs[j + 1])
-            cov = whole
-            if int(sel.sum()) >= ZONE_MIN_STARS:
-                sub = Stars(stars.y[sel], stars.x[sel], stars.radius[sel], stars.saturated[sel], stars.mask, stars.weight,
-                            stars.noise)
-                cov = _psf_cov(L, sub, psf_sigma, settings)
-                differs |= not np.allclose(cov, whole, atol=0.02 * psf_sigma ** 2 + 1e-6)
-            out.append(((ys[i], ys[i + 1], xs[j], xs[j + 1]), cov))
-    return out if differs else None
 
 
 def _ramp(t0: int, t1: int, z0: int, z1: int, n: int) -> np.ndarray:
@@ -511,12 +543,13 @@ def tighten_layer(S: np.ndarray, settings: DetailSettings) -> np.ndarray:
 
 
 def finish(background: np.ndarray, layers: Layers, settings: DetailSettings,
-           cancel: CancelCheck = never_cancel) -> np.ndarray:
+           cancel: CancelCheck = never_cancel, model: StarModel | None = None) -> np.ndarray:
     """分層處理的後半：背景層（已降噪）加強星雲；星點層清邊緣、縮星（變圓）、收緊；再合起來。"""
     stars = layers.stars
     S = clean_layer(layers.stars_layer, stars.noise, settings.clean_stars)
     check(cancel)
-    ratio = _shrink_ratio(layers.L, np.maximum(S.mean(axis=0), 0), stars, settings) if len(stars.y) else None
+    ratio = _shrink_ratio(layers.L, np.maximum(S.mean(axis=0), 0), stars, settings,
+                          model=model) if len(stars.y) else None
     if ratio is not None:
         S = S * ratio[None]
     S = tighten_layer(S, settings)
@@ -528,8 +561,17 @@ def finish(background: np.ndarray, layers: Layers, settings: DetailSettings,
 # ---------------------------------------------------------------------- 星雲細節
 
 
-def sharpen(image: np.ndarray, star_mask: np.ndarray, settings: DetailSettings) -> np.ndarray:
-    """亮度的 1–2 px 係數中，超過噪聲門檻的部分加強；加到三個色版（不改顏色）。星點範圍不動（縮星已處理）。"""
+def sharpen_models(L: np.ndarray) -> list[tuple[float, float, float]]:
+    """星雲細節的門檻：1、2 px 係數的噪聲模型（整張亮度）。"""
+    coeffs, _ = denoise.starlet(L, 2)
+    level = denoise._atrous(denoise._atrous(L, 0), 1)
+    return [denoise.noise_model(w, level) for w in coeffs]
+
+
+def sharpen(image: np.ndarray, star_mask: np.ndarray, settings: DetailSettings,
+            models: list[tuple[float, float, float]] | None = None) -> np.ndarray:
+    """亮度的 1–2 px 係數中，超過噪聲門檻的部分加強；加到三個色版（不改顏色）。星點範圍不動（縮星已處理）。
+    models：整張量好的噪聲模型（只處理一小塊時用）。"""
     gain = 0.3 * settings.sharpen
     if gain <= 0:
         return image
@@ -538,7 +580,7 @@ def sharpen(image: np.ndarray, star_mask: np.ndarray, settings: DetailSettings) 
     level = denoise._atrous(denoise._atrous(L, 0), 1)
     boost = np.zeros_like(L)
     for j, w in enumerate(coeffs):
-        a, b, sky = denoise.noise_model(w, level)
+        a, b, sky = models[j] if models is not None else denoise.noise_model(w, level)
         local = np.sqrt(a + b * np.maximum(level - sky, 0)).astype(np.float32)
         boost += denoise._shrink(w, 3.0 * local)
     soft = 1.0 - (star_mask if star_mask.dtype != bool else blur(star_mask.astype(np.float32), 2.0))

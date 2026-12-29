@@ -70,7 +70,8 @@ PALETTE_BLUR = 2.0        # 判斷綠色超出量用的模糊（完整尺寸像�
 PALETTE_MAX_GAIN = 2.0    # 補亮度時顏色最多放大幾倍，超過的平均加回三色（2026-10-02 使用者看過 1.5／2／3 倍後選定）
 
 
-def hubble_palette(display: np.ndarray, amount: float, pixel_scale: float = 1.0) -> np.ndarray:
+def hubble_palette(display: np.ndarray, amount: float, pixel_scale: float = 1.0,
+                   sky: float | None = None) -> np.ndarray:
     """拉伸後的 SHO 去綠成金藍色調，亮度不變。
 
     綠色超出量用模糊後的影像判斷（e = G − (R+B)/2 的正值）：天空噪聲模糊後幾乎沒有超出量，天空不會被弄成洋紅；
@@ -79,6 +80,7 @@ def hubble_palette(display: np.ndarray, amount: float, pixel_scale: float = 1.0)
     彩色雜點），補不完的平均加回三色。
     在拉伸前做會因為各色版分別壓縮而變成黃綠色，所以放在拉伸之後（2026-10-02 用 NGC2244 比較過）。
     pixel_scale：快速預覽的縮圖一個像素等於完整尺寸幾個像素，模糊半徑跟著換算。
+    sky：整張的天空亮度（只處理一小塊時用；沒給就在這張量）。
     """
     amount = min(1.0, max(0.0, float(amount)))
     if amount <= 0 or display.ndim != 3:
@@ -86,13 +88,15 @@ def hubble_palette(display: np.ndarray, amount: float, pixel_scale: float = 1.0)
     blur = max(0.5, PALETTE_BLUR / pixel_scale)
     r, g, b = (ndimage.gaussian_filter(p, blur) for p in display)
     lum = (r + g + b) / 3
-    # 天空亮度：最暗四分之一的區塊（跟拉伸量天空同一個方法）
-    t = max(8, int(round(stretch.TILE / pixel_scale)))
-    tiles = stretch.sky_tiles(lum, t)
-    mask = np.zeros(lum.shape, bool)
-    th, tw = tiles.shape
-    mask[:th * t, :tw * t] = np.repeat(np.repeat(tiles, t, 0), t, 1)
-    sky = np.float32(np.median(lum[mask])) if mask.any() else np.float32(np.median(lum))
+    if sky is None:
+        # 天空亮度：最暗四分之一的區塊（跟拉伸量天空同一個方法）
+        t = max(8, int(round(stretch.TILE / pixel_scale)))
+        tiles = stretch.sky_tiles(lum, t)
+        mask = np.zeros(lum.shape, bool)
+        th, tw = tiles.shape
+        mask[:th * t, :tw * t] = np.repeat(np.repeat(tiles, t, 0), t, 1)
+        sky = np.median(lum[mask]) if mask.any() else np.median(lum)
+    sky = np.float32(sky)
 
     excess = np.maximum(0, g - (r + b) / 2) * np.float32(amount)
     out = display.copy()
