@@ -20,7 +20,7 @@ from dataclasses import dataclass
 import numpy as np
 from scipy import ndimage
 
-from . import denoise
+from . import denoise, parallel
 from .progress import CancelCheck, check, never_cancel
 
 _POOL = ThreadPoolExecutor(max_workers=3)
@@ -66,7 +66,13 @@ class Stars:
 def _block_mean(img: np.ndarray, f: int) -> np.ndarray:
     h, w = img.shape
     h2, w2 = h // f * f, w // f * f
-    return img[:h2, :w2].reshape(h2 // f, f, w2 // f, f).mean(axis=(1, 3))
+    out = np.empty((h2 // f, w2 // f), img.dtype)
+
+    def one(s: slice) -> None:
+        out[s] = img[s.start * f:s.stop * f, :w2].reshape(s.stop - s.start, f, w2 // f, f).mean(axis=(1, 3))
+
+    parallel.strips(one, h2 // f, h2 * w2)
+    return out
 
 
 def _upsample(small: np.ndarray, shape: tuple[int, int], f: int) -> np.ndarray:
@@ -79,13 +85,19 @@ def _upsample(small: np.ndarray, shape: tuple[int, int], f: int) -> np.ndarray:
     h, w = shape
     y0, y1, wy = axis_weights(h, small.shape[0])
     x0, x1, wx = axis_weights(w, small.shape[1])
-    rows = small[y0] * (1 - wy)[:, None] + small[y1] * wy[:, None]
-    return (rows[:, x0] * (1 - wx) + rows[:, x1] * wx).astype(np.float32)
+    out = np.empty(shape, np.float32)
+
+    def one(s: slice) -> None:
+        rows = small[y0[s]] * (1 - wy[s])[:, None] + small[y1[s]] * wy[s][:, None]
+        out[s] = rows[:, x0] * (1 - wx) + rows[:, x1] * wx
+
+    parallel.strips(one, h, h * w)
+    return out
 
 
 def blur(img: np.ndarray, sigma: float) -> np.ndarray:
     if sigma < 6:
-        return ndimage.gaussian_filter(img, sigma, truncate=3.0).astype(np.float32)
+        return parallel.gaussian(img, sigma, truncate=3.0)
     f = 2 ** int(math.log2(sigma / 3))
     small = ndimage.gaussian_filter(_block_mean(img, f), math.sqrt(max(0.25, (sigma / f) ** 2 - 1 / 12)), truncate=3.0)
     return _upsample(small.astype(np.float32), img.shape, f)
@@ -132,7 +144,7 @@ def fine_noise(L: np.ndarray) -> float:
 
 def find_stars(L: np.ndarray, threshold: float = 5.0) -> Stars:
     coeffs, smooth = denoise.starlet(L, 3)
-    top = L - smooth                      # 8 px 以下的結構
+    top = parallel.rows(np.subtract, L, smooth)   # 8 px 以下的結構
     sig = _fine_mad(top)
     cand = top > threshold * max(sig, 1e-12)
     lab, n = ndimage.label(cand)
@@ -166,10 +178,9 @@ def find_stars(L: np.ndarray, threshold: float = 5.0) -> Stars:
     # 星暈也算進星點層：從星心邊緣往外 3 + 2×半徑 px 用餘弦降到 0
     dist, (iy, ix) = ndimage.distance_transform_edt(~core, return_indices=True)
     extent = 3.0 + 2.0 * radius[lab[iy, ix]]
-    t = np.clip(dist / extent, 0.0, 1.0)
-    weight = (0.5 * (1.0 + np.cos(np.pi * t))).astype(np.float32)
+    weight = parallel.rows(lambda d, e: 0.5 * (1.0 + np.cos(np.pi * np.clip(d / e, 0.0, 1.0))), dist, extent)
     weight[core] = 1.0
-    del dist, iy, ix, t
+    del dist, iy, ix, extent
     return Stars(np.array(ys), np.array(xs), np.array(rs), np.array(sat, bool), weight > 1e-3, weight, sig)
 
 
@@ -278,9 +289,10 @@ def _diagonal(a: np.ndarray, kernel: np.ndarray, sign: int) -> np.ndarray:
     h, w = a.shape
     p = np.pad(a, r)
     out = np.zeros_like(a)
+    term = np.empty_like(a)
     for k, wt in enumerate(kernel):
         d = k - r
-        out += wt * p[r + d:r + d + h, r + sign * d:r + sign * d + w]
+        out += np.multiply(p[r + d:r + d + h, r + sign * d:r + sign * d + w], wt, out=term)
     return out
 
 
@@ -343,6 +355,7 @@ def reduce_stars(image: np.ndarray, stars: Stars, settings: DetailSettings,
     return (out[0] if image.ndim == 2 else out.astype(np.float32)), S
 
 
+RL_CHUNK = 600_000   # 反卷積一條幾個像素（條太窄的話 halo 佔的比例太高）
 ZONES = 3            # 分區量星點形狀：ZONES × ZONES 區
 ZONE_MIN_STARS = 60  # 一區少於這麼多顆典型星就用整張的形狀
 ZONE_OVERLAP = 48    # 相鄰區反卷積重疊、平滑接起來的寬度（px）
@@ -444,10 +457,12 @@ def shrink_ratio_region(SL: np.ndarray, model: StarModel, settings: DetailSettin
             den[here] += wgt
         u = num / np.maximum(den, 1e-6)
     blend = model.blend[oy:oy + h, ox:ox + w]
-    new_L = SL + blend * (u - SL)
-    ratio = np.where(SL > eps, new_L / np.maximum(SL, eps), 1.0).astype(np.float32)
-    np.minimum(ratio, 8.0, out=ratio)
-    return ratio
+
+    def one(s: np.ndarray, u: np.ndarray, b: np.ndarray) -> np.ndarray:
+        new_L = s + b * (u - s)
+        return np.minimum(np.where(s > eps, new_L / np.maximum(s, eps), 1.0).astype(np.float32), 8.0)
+
+    return parallel.rows(one, SL, u, blend)
 
 
 def _ramp(t0: int, t1: int, z0: int, z1: int, n: int) -> np.ndarray:
@@ -462,6 +477,7 @@ def _ramp(t0: int, t1: int, z0: int, z1: int, n: int) -> np.ndarray:
 
 
 def _richardson_lucy(SL: np.ndarray, passes, iterations: int, eps: np.float32) -> np.ndarray:
+    """每次迭代分條做：一條多帶上下 halo 列，在條內做完兩次卷積，halo 的部分丟掉（結果跟整張一起做相同）。"""
     def conv(a: np.ndarray) -> np.ndarray:
         for kind, k in passes:
             if kind == "y":
@@ -472,9 +488,18 @@ def _richardson_lucy(SL: np.ndarray, passes, iterations: int, eps: np.float32) -
                 a = _diagonal(a, k, 1 if kind == "d+" else -1)
         return a
 
-    u = SL.copy()
+    h = SL.shape[0]
+    halo = 2 * sum(len(k) // 2 for kind, k in passes if kind != "x")
+    u, new = SL.copy(), np.empty_like(SL)
+
+    def one(s: slice) -> None:
+        a, b = max(0, s.start - halo), min(h, s.stop + halo)
+        c = conv(SL[a:b] / np.maximum(conv(u[a:b]), eps))
+        np.multiply(u[s], c[s.start - a:s.stop - a], out=new[s])
+
     for _ in range(iterations):
-        u *= conv(SL / np.maximum(conv(u), eps))
+        parallel.strips(one, h, SL.size, chunk=RL_CHUNK)
+        u, new = new, u
     return u
 
 
@@ -500,16 +525,16 @@ class Layers:
 def split(image: np.ndarray) -> Layers:
     """拆成背景層與星點層（相加等於原圖）。星點層＝(影像 − 星點下的背景) × 平滑權重，有正有負（含噪聲）。"""
     planes = image[None] if image.ndim == 2 else image
-    L = planes.mean(axis=0)
+    L = parallel.mean0(planes)
     stars = find_stars(L)
     if len(stars.y) == 0:
         return Layers(image.copy(), np.zeros_like(planes), stars, L)
     under = inpaint(planes, stars.mask)
     # 試過範圍再往外擴 8 px 補一次、兩個取暗的（想讓星暈留在星點層、收緊後不留圓盤）：補的值比真的背景暗，
     # 星點層清邊緣時把混在裡面的背景一起清掉 → 亮星周圍暗斑（17 組亮星黑塊 0.018→0.025、WR134 0.005→0.016），不用
-    S = ((planes - under) * stars.weight[None]).astype(np.float32)
+    S = parallel.rows(lambda p, b, w: (p - b) * w, planes, under, stars.weight[None])
     del under
-    bg = (planes - S).astype(np.float32)
+    bg = parallel.rows(np.subtract, planes, S)
     return Layers(bg[0] if image.ndim == 2 else bg, S, stars, L)
 
 
@@ -520,11 +545,15 @@ def clean_layer(S: np.ndarray, noise: float, strength: float = 1.0) -> np.ndarra
     if strength <= 0 or noise <= 0:
         return S
     # 中位數：去掉孤立的噪聲點，但不會把星核的光往外推（試過高斯模糊：核心的光漏到外圍，每顆星一圈亮環）
-    soft = np.stack(list(_POOL.map(lambda p: ndimage.median_filter(p, size=3), S)))
-    level = blur(S.mean(axis=0), 1.0) / np.float32(noise * strength)
-    a = np.clip((level - STAR_CLEAN_K) / (STAR_CLEAN_HIGH - STAR_CLEAN_K), 0.0, 1.0)
-    a = (a * a * (3 - 2 * a)).astype(np.float32)
-    return (soft + a[None] * (S - soft)).astype(np.float32)
+    soft = np.stack([parallel.median3(p) for p in S])
+    unit = np.float32(noise * strength)
+
+    def mix(S: np.ndarray, soft: np.ndarray, level: np.ndarray) -> np.ndarray:
+        a = np.clip((level / unit - STAR_CLEAN_K) / (STAR_CLEAN_HIGH - STAR_CLEAN_K), 0.0, 1.0)
+        a = (a * a * (3 - 2 * a)).astype(np.float32)
+        return soft + a * (S - soft)
+
+    return parallel.rows(mix, S, soft, blur(parallel.mean0(S), 1.0)[None])
 
 
 def tighten_layer(S: np.ndarray, settings: DetailSettings) -> np.ndarray:
@@ -548,14 +577,14 @@ def finish(background: np.ndarray, layers: Layers, settings: DetailSettings,
     stars = layers.stars
     S = clean_layer(layers.stars_layer, stars.noise, settings.clean_stars)
     check(cancel)
-    ratio = _shrink_ratio(layers.L, np.maximum(S.mean(axis=0), 0), stars, settings,
+    ratio = _shrink_ratio(layers.L, np.maximum(parallel.mean0(S), 0), stars, settings,
                           model=model) if len(stars.y) else None
     if ratio is not None:
-        S = S * ratio[None]
+        S = parallel.rows(np.multiply, S, ratio[None])
     S = tighten_layer(S, settings)
     check(cancel)
     bg = sharpen(background, stars.weight, settings)
-    return (bg + S[0]) if bg.ndim == 2 else (bg + S).astype(np.float32)
+    return parallel.rows(np.add, bg, S[0] if bg.ndim == 2 else S)
 
 
 # ---------------------------------------------------------------------- 星雲細節
@@ -575,17 +604,17 @@ def sharpen(image: np.ndarray, star_mask: np.ndarray, settings: DetailSettings,
     gain = 0.3 * settings.sharpen
     if gain <= 0:
         return image
-    L = image if image.ndim == 2 else image.mean(axis=0)
+    L = image if image.ndim == 2 else parallel.mean0(image)
     coeffs, _ = denoise.starlet(L, 2)
     level = denoise._atrous(denoise._atrous(L, 0), 1)
     boost = np.zeros_like(L)
     for j, w in enumerate(coeffs):
         a, b, sky = models[j] if models is not None else denoise.noise_model(w, level)
-        local = np.sqrt(a + b * np.maximum(level - sky, 0)).astype(np.float32)
-        boost += denoise._shrink(w, 3.0 * local)
+        thr = parallel.rows(lambda v, a=a, b=b, sky=sky: 3.0 * np.sqrt(a + b * np.maximum(v - sky, 0)), level)
+        boost = parallel.rows(np.add, boost, denoise._shrink(w, thr))
     soft = 1.0 - (star_mask if star_mask.dtype != bool else blur(star_mask.astype(np.float32), 2.0))
-    boost *= gain * soft
-    return (image + boost) if image.ndim == 2 else (image + boost[None]).astype(np.float32)
+    boost = parallel.rows(lambda b, s: b * (gain * s), boost, soft)
+    return parallel.rows(np.add, image, boost if image.ndim == 2 else boost[None])
 
 
 def process(image: np.ndarray, settings: DetailSettings = DetailSettings(),

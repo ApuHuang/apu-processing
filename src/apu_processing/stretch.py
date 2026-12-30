@@ -18,6 +18,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from . import parallel
+
 CURVE_A = 9.47
 CURVE_P = 0.563
 NOISE_SCALE = 8
@@ -54,7 +56,7 @@ class StretchNoise:
 
 
 def _luminance(image: np.ndarray) -> np.ndarray:
-    return image if image.ndim == 2 else image.mean(axis=0)
+    return image if image.ndim == 2 else parallel.mean0(image)
 
 
 def _block_mean(img: np.ndarray, f: int) -> np.ndarray:
@@ -69,7 +71,7 @@ def sky_tiles(luminance: np.ndarray, tile: int = TILE) -> np.ndarray:
     th, tw = h // tile, w // tile
     if th < 2 or tw < 2:
         return np.ones((max(th, 1), max(tw, 1)), bool)
-    med = np.median(luminance[:th * tile, :tw * tile].reshape(th, tile, tw, tile), axis=(1, 3))
+    med = parallel.tile_medians(luminance, tile)
     inner = np.zeros_like(med, bool)
     my, mx = max(1, th // 50), max(1, tw // 50)
     inner[my:th - my, mx:tw - mx] = True
@@ -100,7 +102,7 @@ def measure(image: np.ndarray, pixel_scale: float = 1.0) -> StretchNoise:
     th, tw = tiles.shape
     mask = np.zeros(L.shape, bool)
     mask[:th * tile, :tw * tile] = np.repeat(np.repeat(tiles, tile, 0), tile, 1)
-    sky = tuple(float(np.median(p[mask])) for p in planes)
+    sky = parallel.each(lambda p: float(np.median(p[mask])), planes)
 
     f = max(1, int(round(NOISE_SCALE / pixel_scale)))
     coarse_mask = _block_mean(mask.astype(np.float32), f) > 0.999 if f > 1 else mask
@@ -117,7 +119,7 @@ def measure(image: np.ndarray, pixel_scale: float = 1.0) -> StretchNoise:
 
     sigma = scale_noise(L)
     color, amount = _faint_signal(planes, L, tile, sigma)
-    return StretchNoise(sky=sky, sigma=sigma, channel_sigma=tuple(scale_noise(p) for p in planes),
+    return StretchNoise(sky=sky, sigma=sigma, channel_sigma=parallel.each(scale_noise, planes),
                         faint_color=color, faint_amount=amount)
 
 
@@ -130,13 +132,8 @@ def _faint_signal(planes: np.ndarray, L: np.ndarray, tile: int, sigma: float) ->
         return (1.0, 1.0, 1.0), 0.0
     step = 2 if tile >= 16 else 1
 
-    def tile_median(p: np.ndarray) -> np.ndarray:
-        # 每個區塊各自隔點抽樣。以前是整張先隔點抽再切區塊：區塊邊長是奇數時（縮圖倍率 3 → 21 px）
-        # 抽出來的列數不是 th × tile//step，reshape 失敗；偶數時兩種寫法取到的像素完全一樣
-        v = p[:th * tile, :tw * tile].reshape(th, tile, tw, tile)[:, ::step, :, ::step]
-        return np.median(v.transpose(0, 2, 1, 3).reshape(th, tw, -1), axis=2).ravel()
-
-    med = np.stack([tile_median(p) for p in planes])
+    # 每個區塊各自隔點抽樣（整張先隔點抽再切區塊的話，區塊邊長是奇數時對不齊）
+    med = np.stack([parallel.tile_medians(p, tile, step).ravel() for p in planes])
     order = np.argsort(med.mean(axis=0))
     n = order.size
     lo = order[int(0.005 * n):max(int(0.005 * n) + 1, int(0.03 * n))]
@@ -174,8 +171,8 @@ def apply(image: np.ndarray, settings: StretchSettings = StretchSettings(),
     black = black_points(noise, settings)
     for c, plane in enumerate(planes):
         sigma = noise.sigma if settings.linked else noise.channel_sigma[c]
-        u = (plane - np.float32(black[c])) * np.float32(gain / sigma)
-        out[c] = curve(u, settings.background)
+        zero, unit = np.float32(black[c]), np.float32(gain / sigma)
+        out[c] = parallel.rows(lambda p, zero=zero, unit=unit: curve((p - zero) * unit, settings.background), plane)
     return out[0] if image.ndim == 2 else out
 
 

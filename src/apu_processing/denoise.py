@@ -21,6 +21,7 @@ from dataclasses import dataclass
 import numpy as np
 from scipy import ndimage
 
+from . import parallel
 from .progress import CancelCheck, check, never_cancel
 
 _POOL = ThreadPoolExecutor(max_workers=3)
@@ -66,24 +67,45 @@ OCTAVE_RATIO = 0.52
 OCTAVE_QUANTILE = 0.25
 
 
-def _atrous_axis(x: np.ndarray, step: int, axis: int) -> np.ndarray:
-    """B3 樣條帶洞平滑的一個方向：只加 5 個位移後的影像（長卷積核大部分是 0，直接卷積很浪費）。"""
-    n = x.shape[axis]
-    pad = [(0, 0), (0, 0)]
-    pad[axis] = (2 * step, 2 * step)
-    xp = np.pad(x, pad, mode="symmetric") if 2 * step < n else np.pad(x, pad, mode="edge")
-    out = None
-    for k, wt in enumerate(B3):
-        sl = [slice(None), slice(None)]
-        sl[axis] = slice(k * step, k * step + n)
-        term = xp[tuple(sl)] * wt
-        out = term if out is None else out + term
-    return out.astype(np.float32, copy=False)
-
-
 def _atrous(plane: np.ndarray, j: int) -> np.ndarray:
+    """B3 樣條帶洞平滑（先垂直、再水平）：只加 5 個位移後的影像（長卷積核大部分是 0，直接卷積很浪費）。
+    分條做、每條用自己的暫存陣列，不配置整張的暫存。邊緣鏡射；影像比核還小時重複邊緣。"""
     step = 2 ** j
-    return _atrous_axis(_atrous_axis(plane, step, 0), step, 1)
+    h, w = plane.shape
+    reach = 2 * step
+    out = np.empty((h, w), np.float32)
+
+    def source_rows(s: slice, shift: int) -> np.ndarray:
+        a, b = s.start + shift, s.stop + shift
+        if a >= 0 and b <= h:
+            return plane[a:b]
+        idx = np.arange(a, b)
+        if reach < h:
+            idx = np.where(idx < 0, -1 - idx, idx)
+            idx = np.where(idx >= h, 2 * h - 1 - idx, idx)
+        return plane[np.clip(idx, 0, h - 1)]
+
+    def one(s: slice) -> None:
+        n = s.stop - s.start
+        wide = np.empty((n, w + 2 * reach), np.float32)
+        mid = wide[:, reach:reach + w]
+        term = np.empty((n, w), np.float32)
+        np.multiply(source_rows(s, -reach), B3[0], out=mid)
+        for k in range(1, 5):
+            mid += np.multiply(source_rows(s, (k - 2) * step), B3[k], out=term)
+        if reach < w:
+            wide[:, :reach] = mid[:, reach - 1::-1]
+            wide[:, reach + w:] = mid[:, :w - reach - 1:-1]
+        else:
+            wide[:, :reach] = mid[:, :1]
+            wide[:, reach + w:] = mid[:, -1:]
+        total = out[s]
+        np.multiply(wide[:, :w], B3[0], out=total)
+        for k in range(1, 5):
+            total += np.multiply(wide[:, k * step:k * step + w], B3[k], out=term)
+
+    parallel.strips(one, h, h * w)
+    return out
 
 
 def starlet(plane: np.ndarray, scales: int = SCALES) -> tuple[list[np.ndarray], np.ndarray]:
@@ -91,22 +113,26 @@ def starlet(plane: np.ndarray, scales: int = SCALES) -> tuple[list[np.ndarray], 
     c = plane
     for j in range(scales):
         smooth = _atrous(c, j)
-        coeffs.append(c - smooth)
+        coeffs.append(parallel.rows(np.subtract, c, smooth))
         c = smooth
     return coeffs, c
 
 
 def _opponent(image: np.ndarray) -> np.ndarray:
-    r, g, b = image
-    return np.stack([(r + g + b) / 3, (r - b) / 2, (2 * g - r - b) / 4]).astype(np.float32)
+    def one(x: np.ndarray) -> np.ndarray:
+        r, g, b = x
+        return np.stack([(r + g + b) / 3, (r - b) / 2, (2 * g - r - b) / 4])
+    return parallel.rows(one, image)
 
 
 def _from_opponent(opp: np.ndarray) -> np.ndarray:
-    L, c1, c2 = opp
-    r = L + c1 - 2 * c2 / 3
-    b = L - c1 - 2 * c2 / 3
-    g = L + 4 * c2 / 3
-    return np.stack([r, g, b]).astype(np.float32)
+    def one(x: np.ndarray) -> np.ndarray:
+        L, c1, c2 = x
+        r = L + c1 - 2 * c2 / 3
+        b = L - c1 - 2 * c2 / 3
+        g = L + 4 * c2 / 3
+        return np.stack([r, g, b])
+    return parallel.rows(one, opp)
 
 
 def _tile_stats(values: np.ndarray, level: np.ndarray, tile: int = TILE) -> tuple[np.ndarray, np.ndarray]:
@@ -173,14 +199,18 @@ class PlaneNoise:
 
 
 def _shrink(w: np.ndarray, thr: np.ndarray | float) -> np.ndarray:
-    w2 = w * w
-    return w * np.maximum(0.0, 1.0 - (thr * thr) / np.maximum(w2, 1e-30))
+    def one(w: np.ndarray, thr: np.ndarray | float = thr) -> np.ndarray:
+        return w * np.maximum(0.0, 1.0 - (thr * thr) / np.maximum(w * w, 1e-30))
+    return parallel.rows(one, w, thr) if isinstance(thr, np.ndarray) and thr.ndim == 2 else one(w)
 
 
 def _shrink_neighbour(w: np.ndarray, thr: np.ndarray | float, size: int = NEIGHBOUR_SIZE) -> np.ndarray:
     """跟 _shrink 一樣的收縮形狀，但拿來跟門檻比的是周圍 size×size 的平均能量。"""
-    energy = ndimage.uniform_filter(w * w, size=size, mode="reflect")
-    return (w * np.maximum(0.0, 1.0 - (thr * thr) / np.maximum(energy, 1e-30))).astype(np.float32)
+    energy = parallel.uniform(parallel.rows(np.square, w), size)
+    if not isinstance(thr, np.ndarray):
+        thr = np.full((1, 1), thr, np.float32)
+    thr = np.broadcast_to(thr, w.shape)
+    return parallel.rows(lambda w, e, t: w * np.maximum(0.0, 1.0 - (t * t) / np.maximum(e, 1e-30)), w, energy, thr)
 
 
 def clean(image: np.ndarray, settings: DenoiseSettings = DenoiseSettings(),
@@ -213,18 +243,17 @@ def _clean_planes(image: np.ndarray, settings: DenoiseSettings, cancel: CancelCh
         if measured is not None:
             measured[p] = m
         a0, b0, sky, base = m.a0, m.b0, m.sky, m.base
-        shape = np.sqrt(1 + (b0 / a0) * np.maximum(level - sky, 0)).astype(np.float32)
+        shape = parallel.rows(lambda v: np.sqrt(1 + (b0 / a0) * np.maximum(v - sky, 0)), level)
         for j, w in enumerate(coeffs):
             # 1、2 px 直接量（疊圖的噪聲有空間相關，不能用白噪聲的比例從 1 px 換算）
             if settings.shared_shape:
-                local = (np.float32(base[j]) * shape).astype(np.float32)
+                local = parallel.rows(lambda v, s=np.float32(base[j]): s * v, shape)
             else:
                 a, b, sky_j = noise_model(w, level)
                 local = np.sqrt(a + b * np.maximum(level - sky_j, 0)).astype(np.float32)
-            if neighbour:
-                acc = acc + _shrink_neighbour(w, NEIGHBOUR_K * ks[j] * local)
-            else:
-                acc = acc + _shrink(w, ks[j] * local)
+            k = NEIGHBOUR_K * ks[j] if neighbour else ks[j]
+            thr = parallel.rows(lambda v, k=k: k * v, local)
+            acc = parallel.rows(np.add, acc, (_shrink_neighbour if neighbour else _shrink)(w, thr))
             check(cancel)
         return acc
 
@@ -252,6 +281,6 @@ def reduce(image: np.ndarray, settings: DenoiseSettings = DenoiseSettings(),
     if settings.amount <= 0:
         return image
     for p, a in enumerate(mix_amounts(settings, before.shape[0])):
-        after[p] = before[p] + np.float32(a) * (after[p] - before[p])
+        after[p] = parallel.rows(lambda x, y, a=np.float32(a): x + a * (y - x), before[p], after[p])
     out = after[0] if image.ndim == 2 else _from_opponent(after)
-    return out.astype(np.float32)
+    return out.astype(np.float32, copy=False)

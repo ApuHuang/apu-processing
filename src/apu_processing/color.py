@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import numpy as np
 from scipy import ndimage
 
+from . import parallel
 from .stretch import StretchNoise, measure
 
 TARGET_RG = 1.07
@@ -46,8 +47,8 @@ def star_labels(image: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, 
     可用＝面積 4–400 px、沒飽和（光通量是否為正另外看）。"""
     from .denoise import starlet
 
-    L = image.mean(0)
-    Lt = L - starlet(L, 3)[1]           # 8 px 以下的結構（比形態學 opening 快很多）
+    L = parallel.mean0(image)
+    Lt = parallel.rows(np.subtract, L, starlet(L, 3)[1])           # 8 px 以下的結構（比形態學 opening 快很多）
     sig = 1.4826 * float(np.median(np.abs(Lt - np.median(Lt))))
     lab, n = ndimage.label(Lt > 8 * max(sig, 1e-12))
     idx = np.arange(1, n + 1)
@@ -66,7 +67,8 @@ def label_fluxes(image: np.ndarray, lab: np.ndarray, idx: np.ndarray) -> np.ndar
     """每個標籤三色的光通量（8 px 以下的結構加總），(n, 3)。"""
     from .denoise import starlet
 
-    return np.stack([ndimage.sum_labels(c - starlet(c, 3)[1], lab, idx) for c in image], axis=1)
+    tops = [parallel.rows(np.subtract, c, starlet(c, 3)[1]) for c in image]
+    return np.stack(parallel.each(lambda t: ndimage.sum_labels(t, lab, idx), tops), axis=1)
 
 
 def star_table(image: np.ndarray, max_stars: int = 3000) -> StarTable:
@@ -173,11 +175,10 @@ def apply(image: np.ndarray, balance: ColorBalance, noise: StretchNoise | None =
     noise = noise or measure(image)
     sky = np.asarray(noise.sky, np.float32)[:, None, None]
     gains = np.asarray(balance.gains, np.float32)[:, None, None]
-    out = ((image - sky) * gains + sky).astype(np.float32)
+    out = parallel.rows(lambda x: (x - sky) * gains + sky, image)
     top = saturation_level(image) if top is None else top
     near = image.max(axis=0) >= 0.97 * top if top > 0 else None
     if near is not None and near.any():
-        soft = ndimage.gaussian_filter(ndimage.binary_dilation(near, iterations=2).astype(np.float32), 1.5)
-        neutral = out.max(axis=0, keepdims=True)
-        out = out + soft[None] * (neutral - out)
+        soft = parallel.gaussian(ndimage.binary_dilation(near, iterations=2).astype(np.float32), 1.5)
+        out = parallel.rows(lambda x, s: x + s * (x.max(axis=0, keepdims=True) - x), out, soft[None])
     return out
