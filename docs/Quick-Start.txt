@@ -1,4 +1,4 @@
-APU Processing 0.2.5（Astrophotography Processing Utility）
+APU Processing 0.3.0（Astrophotography Processing Utility）
 
 APU Astro 系列的後製軟體。Mac 與 Windows 同一套程式，取代 APU Astro v0.9.8（Swift）。
 
@@ -11,13 +11,13 @@ APU Astro 系列的後製軟體。Mac 與 Windows 同一套程式，取代 APU A
 使用方式
 1. 按「開啟」（⌘O／Ctrl+O），選未拉伸的線性影像（FIT／FITS／FTS、TIFF、PNG）；也可以把檔案拖到程式圖示上。一次選好幾張單色 master 會合成成彩色（見下面「多濾鏡合成」）；也可以選疊圖紀錄（.recipe.json），一次開那次疊出來的所有 master。
 2. 開啟後會自動用建議設定處理：去光梯度 → 校色 → 降噪 → 縮星與星雲細節 → 依噪聲自動拉伸。大圖會先出快速預覽，再換成完整結果。
-3. 右側面板的任何開關或滑桿，停手 0.3 秒後自動更新；頂部可以在「原圖／上次結果／目前結果」之間切換比較，縮放與位置不變。
+3. 調右側面板的開關或滑桿時，先更新最上面的「1:1 預覽」（約 1 秒）和整張的快速預覽；滿意後按「套用到整張」。小張影像會直接更新，不用按。在影像上點一下選 1:1 預覽要看的位置，按住預覽看套用前的樣子。頂部可以在「原圖／上次結果／目前結果／對照」之間切換，縮放與位置不變；「對照」可以拖曳中間的線。
 4. 「拉伸」：強度 50% 是預設；「背景保留色彩」讓背景帶上暗處微弱星雲的顏色（滿版 Hα 的暗紅、反射星雲的藍），亮度不變，預設 50%。程式分不出暗處是光害還是微弱的星雲，背景太紅或太藍就往下調，0% 是中性的天空。
 5. 「成品微調」（明暗、對比、飽和度、去綠、分色版曲線）只重畫畫面，不用重新處理。
 6. 疊圖邊緣有壞邊時，先按「裁切」拖出要保留的範圍再「套用」；master 旁邊有覆蓋率圖（檔名加 _coverage）時，可以按「依覆蓋率建議裁切」自動畫出範圍。也可以旋轉 90° 與左右／上下翻轉。原始檔不會被修改，「還原」回到原樣。
 7. 滾輪或觸控板縮放（以游標為中心），拖曳平移，雙擊回到符合視窗（⌘0／Ctrl+0；⌘1 是 100%）。
-8. 「儲存」：PNG／JPEG／TIFF（16-bit）存成品；FITS 存線性處理結果（32-bit 浮點）。
-9. 有新版時，頂部版號旁邊會出現藍色的「↓ 新版」，按一下用瀏覽器下載。程式開啟時會連到 GitHub 查版本（一天最多一次，不送個人資料；沒網路不影響使用），不想檢查可以在「說明」選單取消「開啟時檢查新版本」。
+8. 「儲存」：PNG／JPEG／TIFF（16-bit）存成品；FITS 存線性處理結果（32-bit 浮點）。有還沒套用的設定時，會先套用再存。
+9. 有新版時，頂部版號旁邊會出現藍色的「↓ 新版」，按一下用瀏覽器下載。程式開啟時會連到 GitHub 查版本（一天最多一次，不送個人資料；沒網路不影響使用），不想檢查可以按一下頂部的版號（Mac 也可以用「說明」選單），取消「開啟時檢查新版本」。
 
 多濾鏡合成（0.2.0 新增）
 - 右側最上面的「合成」可以切換 HOO（Ha → 紅，OIII → 綠與藍）、SHO（SII → 紅，Ha → 綠，OIII → 藍）、RGB。
@@ -36,9 +36,8 @@ APU Astro 系列的後製軟體。Mac 與 Windows 同一套程式，取代 APU A
 - 校色用星點的平均顏色做白平衡，不靠星表；星場的平均星色偏紅或偏藍的目標，顏色會跟用星表校色的結果差一些。
 - Mac 的 Retina 螢幕上，影像顯示解析度是原生的一半（Tk 的限制），放大到 200% 以上沒有差別；存出來的檔案不受影響。
 - 處理速度比 APU Astro v0.9.8 慢：Mac M 系列 2000 萬像素約 10–15 秒、3000 萬像素約 25 秒；Windows（Ryzen 5 5600X）約慢一倍，2000 萬像素約 30 秒、3300 萬像素約 55 秒。
-- Windows 上滾輪縮放稍卡（每格約 0.1 秒）。
 - 多濾鏡合成只能在視窗裡做，命令列還不行。
-- 還沒疊圖、也還沒解拜耳的彩色相機單張原始檔（FITS 標頭有 BAYERPAT）會被當成單色影像處理，請先疊圖再開。
+- 還沒疊圖、也還沒解拜耳的彩色相機單張原始檔（FITS 標頭有 BAYERPAT）不能開，請先疊圖。
 
 English
 
@@ -48,13 +47,13 @@ First launch (Mac): not signed with a paid Apple certificate. If macOS blocks it
 First launch (Windows): extract the zip, run APUProcessing.exe; if SmartScreen appears, click More info → Run anyway.
 
 1. Open an unstretched linear image (FIT/FITS/FTS, TIFF, PNG). It is processed right away with the recommended settings: gradient removal → color calibration → denoise → star reduction and nebula detail → noise-aware stretch. Large images show a quick preview first. Select several mono masters at once to combine them into color, or open a stacking record (.recipe.json) to load every master from that stacking run.
-2. Every switch and slider updates the result 0.3 s after you stop; compare Original / Previous / Current at the top.
+2. Changing a switch or slider first updates the 1:1 preview at the top of the panel (about a second) and a quick preview of the whole image; press "Apply to image" when you like it (small images update by themselves). Click the image to choose what the 1:1 preview shows, and hold the mouse button on it to see it before the change. Switch between Original / Previous / Current / Compare at the top; in Compare, drag the line in the middle.
 3. Stretch: 50% strength is the default. Background color (default 50%) tints the background with the color of the faint nebulosity in the dark areas (deep red for full-frame H-alpha, blue for reflection nebulae); the app cannot tell that from light pollution, so lower it if the background looks too red or too blue (0% is a neutral sky).
 4. Finishing (brightness, contrast, saturation, remove green, per-channel curves) only redraws the screen.
 5. Crop, rotate 90°, and flip without touching the file; Reset goes back to the file as loaded. When a master has a coverage map next to it (its name with _coverage), "Suggest crop from coverage" draws the well-covered area for you.
-6. Save as PNG / JPEG / TIFF (16-bit) for the finished image, or FITS for the linear result.
-7. When a new version is out, a blue "↓ New" badge appears next to the version number; click it to download in your browser. The app asks GitHub for the latest version at startup (at most once a day, no personal data; works offline too). Turn this off with Help > Check for New Versions at Startup.
+6. Save as PNG / JPEG / TIFF (16-bit) for the finished image, or FITS for the linear result. Pending settings are applied first.
+7. When a new version is out, a blue "↓ New" badge appears next to the version number; click it to download in your browser. The app asks GitHub for the latest version at startup (at most once a day, no personal data; works offline too). To turn this off, click the version number at the top (or use the Help menu on a Mac) and clear Check for New Versions at Startup.
 
 Combine (new in 0.2.0): HOO, SHO or RGB from mono masters, matched by their FILTER keyword (common spellings such as Ha/H, OIII/O, SII/S are recognized; change it in the drop-down if wrong). Each channel has its own sky removed and its noise brought to the same level before combining, so a weak channel is not blown up into noise; raise a channel's Strength to make it stand out. Hubble palette (100% for SHO) turns excess green into gold and blue tones after the stretch without changing brightness. HOO and SHO are not color calibrated by default. With coverage maps, gradient removal samples only well-covered areas.
 
-Known limitations: about twice as slow on Windows (Ryzen 5 5600X: 20 MP about 30 s, 33 MP about 55 s) as on Apple silicon; mouse-wheel zoom is a little sluggish on Windows; combining is available in the window only, not on the command line; unstacked raw frames from color cameras (Bayer data, BAYERPAT in the FITS header) are treated as mono, so stack them first.
+Known limitations: about twice as slow on Windows (Ryzen 5 5600X: 20 MP about 30 s, 33 MP about 55 s) as on Apple silicon; combining is available in the window only, not on the command line; unstacked raw frames from color cameras (Bayer data, BAYERPAT in the FITS header) cannot be opened; stack them first.
