@@ -59,3 +59,33 @@ def test_errors_and_nested_calls(small_chunks):
     seen = []
     parallel.strips(lambda s: parallel.strips(seen.append, 100, 10 ** 6), 400, 400 * 400)
     assert seen and all(s == slice(0, 100) for s in seen)
+
+
+def _clipped_star(size: int = 61) -> np.ndarray:
+    """曝光過度的星：平頂、邊緣陡，外面有淡淡的星暈。"""
+    yy, xx = np.indices((size, size)) - size // 2
+    r2 = (yy ** 2 + xx ** 2).astype(np.float32)
+    return np.minimum(4 * np.exp(-r2 / 8), 1.0) + 0.03 * np.exp(-r2 / 60)
+
+
+def test_clipped_star_gets_no_dark_ring():
+    star = _clipped_star().astype(np.float32)
+    kernels = detail.gaussian_kernels(np.eye(2) * 1.6 ** 2)
+    u = detail._richardson_lucy(star, kernels, 15, np.float32(1e-7))
+    row = lambda a: a[30, 34:48]                 # 星核（半徑約 3.3 px）外面
+    rebound = lambda a: float((np.maximum.accumulate(row(a)[::-1])[::-1] - row(a)).max())
+    filled = detail._fill_rings(u, star, 1e-4, 0.8)
+    assert rebound(u) > 0.005                    # 只有反卷積：核心外有暗環
+    assert rebound(filled) < 0.2 * rebound(u)
+    assert (filled >= u).all()
+    # 暗星（跟噪聲差不多）不墊
+    np.testing.assert_array_equal(detail._fill_rings(u, star, 0.1, 0.8), u)
+
+
+def test_fill_rings_does_not_depend_on_strips(image, monkeypatch):
+    star = np.abs(image)
+    u = star * 0.5
+    whole = detail._fill_rings(u, star, 1e-4, 0.8)
+    monkeypatch.setattr(parallel, "CHUNK", 1)
+    monkeypatch.setattr(parallel.strips, "__defaults__", (2000,))
+    np.testing.assert_array_equal(detail._fill_rings(u, star, 1e-4, 0.8), whole)

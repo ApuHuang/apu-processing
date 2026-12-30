@@ -355,6 +355,53 @@ def reduce_stars(image: np.ndarray, stars: Stars, settings: DetailSettings,
     return (out[0] if image.ndim == 2 else out.astype(np.float32)), S
 
 
+# 暗環墊底：星點剖面跟高斯差很多（曝光過度的星核是平頂、邊緣陡）時，反卷積會在亮星核心外挖出一圈暗環。
+# 灰階侵蝕（最小值濾波）縮小的星由星心往外一定遞減，不會有暗環，拿來當下限。
+# 只墊亮星：暗星和星雲小結靠反卷積收緊才有細節，墊了會變鬆。
+# 星點小而密的 M8（5700 顆亮星）：有暗環的 5.1% → 0.8%，星點大小不變；300 倍／1% 時還留 3.1%
+RING_SNR = 100.0     # 附近最亮處超過幾倍噪聲開始墊（兩倍時全墊）
+RING_LEVEL = 0.003   # 亮度在附近最亮處的這個比例以上才墊（兩倍時全墊）；更外圍是星雲紋理
+RING_WINDOW = 15     # 「附近」的範圍（px）
+# 侵蝕半徑（px）對應縮小倍數（高斯星 FWHM 2.7–6 px 量的）
+_ERODE_SHRINK = (0.0, 0.10, 0.20, 0.30, 0.40)    # 1 − 縮小倍數
+_ERODE_RADIUS = (0.0, 0.47, 0.88, 1.45, 2.00)
+
+
+def _erode(a: np.ndarray, radius: float) -> np.ndarray:
+    """灰階侵蝕，半徑可以是小數：十字 → 3×3 → 十字一層層做，層與層之間線性內插。"""
+    cross = ndimage.generate_binary_structure(2, 1)
+    lower = a
+    for i, footprint in enumerate((cross, np.ones((3, 3), bool), cross)):
+        if radius <= i:
+            break
+        upper, lower = lower, ndimage.grey_erosion(lower, footprint=footprint)
+        part = np.float32(min(1.0, radius - i))
+        lower = lower if part == 1 else upper + part * (lower - upper)
+    return lower
+
+
+def _fill_rings(u: np.ndarray, SL: np.ndarray, noise: float, shrink: float) -> np.ndarray:
+    """反卷積的結果 u 在亮星旁不低於侵蝕版（見 RING_SNR）。分條做，上下多帶 halo 列，結果跟整張一起做相同。"""
+    if noise <= 0:
+        return u
+    radius = float(np.interp(1.0 - shrink, _ERODE_SHRINK, _ERODE_RADIUS))
+    h = SL.shape[0]
+    halo = RING_WINDOW // 2 + 1
+    out = np.empty_like(u)
+
+    def one(s: slice) -> None:
+        a, b = max(0, s.start - halo), min(h, s.stop + halo)
+        here = slice(s.start - a, s.stop - a)
+        peak = ndimage.maximum_filter(SL[a:b], size=RING_WINDOW)[here]
+        floor = _erode(SL[a:b], radius)[here]
+        gate = np.clip(np.log2(np.maximum(peak / (RING_SNR * noise), 1e-6)), 0.0, 1.0)
+        near = np.clip(SL[s] / np.maximum(RING_LEVEL * peak, 1e-30) - 1.0, 0.0, 1.0)
+        out[s] = u[s] + gate * near * np.maximum(floor - u[s], 0.0)
+
+    parallel.strips(one, h, SL.size)
+    return out
+
+
 RL_CHUNK = 600_000   # 反卷積一條幾個像素（條太窄的話 halo 佔的比例太高）
 ZONES = 3            # 分區量星點形狀：ZONES × ZONES 區
 ZONE_MIN_STARS = 60  # 一區少於這麼多顆典型星就用整張的形狀
@@ -370,6 +417,7 @@ class StarModel:
     whole: np.ndarray                               # 整張的拉長：長短軸變異數差 × 長軸方向（2×2）
     zones: list[tuple[tuple[int, int, int, int], np.ndarray]] | None    # 各區的拉長；None＝不分區
     blend: np.ndarray                               # 每個像素要不要縮（大星、飽和星 0）
+    noise: float = 0.0                              # 找星時量的噪聲（暗環墊底用）
 
 
 def _stretch_cov(L: np.ndarray, stars: Stars, settings: DetailSettings) -> np.ndarray:
@@ -409,7 +457,7 @@ def measure_star_model(L: np.ndarray, stars: Stars, settings: DetailSettings) ->
                                     stars.weight, stars.noise)
                         cov = _stretch_cov(L, sub, settings)
                     zones.append(((ys[i], ys[i + 1], xs[j], xs[j + 1]), cov))
-    return StarModel((H, W), measure_fwhm(L, stars), measure_core_fwhm(L, stars), whole, zones, blend)
+    return StarModel((H, W), measure_fwhm(L, stars), measure_core_fwhm(L, stars), whole, zones, blend, stars.noise)
 
 
 def _shrink_ratio(L: np.ndarray, SL: np.ndarray, stars: Stars, settings: DetailSettings,
@@ -456,6 +504,7 @@ def shrink_ratio_region(SL: np.ndarray, model: StarModel, settings: DetailSettin
             num[here] += wgt * u_t
             den[here] += wgt
         u = num / np.maximum(den, 1e-6)
+    u = _fill_rings(u, SL, model.noise, f)
     blend = model.blend[oy:oy + h, ox:ox + w]
 
     def one(s: np.ndarray, u: np.ndarray, b: np.ndarray) -> np.ndarray:
