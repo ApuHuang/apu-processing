@@ -7,7 +7,7 @@
 
 ![程式畫面](docs/screenshot.png)
 
-*IC2177（海鷗星雲），開檔後用建議設定自動處理，約 7 秒*
+*IC2177（海鷗星雲），開檔後用建議設定自動處理（Windows 版，約 13 秒）*
 
 ## 特色
 
@@ -29,7 +29,7 @@
 
 ![多濾鏡合成](docs/screenshot-compose.png)
 
-*NGC2244（玫瑰星雲）三張單色 master 合成 SHO、加上哈伯色調（Windows 版，約 23 秒）*
+*NGC2244（玫瑰星雲）三張單色 master 合成 SHO、加上哈伯色調（Windows 版，約 20 秒）*
 
 ## 下載
 
